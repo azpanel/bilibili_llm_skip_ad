@@ -17,6 +17,7 @@ if not exist "%PYTHON%" (
 
 set "REQUIREMENTS=local_transcriber\requirements.txt"
 set "CHECK_IMPORTS=import fastapi, uvicorn, faster_whisper, imageio_ffmpeg, truststore, opencc, rich"
+if /i "%BILI_TRANSCRIBER_DEVICE%"=="cpu" set "REQUIREMENTS=local_transcriber\requirements-cpu.txt"
 if /i "%BILI_TRANSCRIBER_DEVICE%"=="npu" (
     set "REQUIREMENTS=local_transcriber\requirements-common.txt"
     set "CHECK_IMPORTS=import fastapi, uvicorn, imageio_ffmpeg, truststore, opencc, rich"

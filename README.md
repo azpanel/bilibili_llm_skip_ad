@@ -17,7 +17,9 @@ Manifest V3 Chrome 扩展：从 B 站视频已有字幕中识别广告/推广时
 
 ## 本机语音识别
 
-需要 Python 3.10+、可执行的 FFmpeg，以及支持 CUDA 的 NVIDIA 驱动。默认使用 CUDA/FP16；首次使用 faster-whisper 可能需要下载模型。若需强制使用 CPU，可设置 `BILI_TRANSCRIBER_DEVICE=cpu BILI_TRANSCRIBER_COMPUTE_TYPE=int8`。
+需要 Python 3.10+ 和 FFmpeg（启动脚本可通过 Python 依赖提供）。`StartAudioRecognition.bat` 默认使用 CUDA/FP16，需要支持 CUDA 的 NVIDIA 驱动；首次使用 faster-whisper 可能需要下载模型。
+
+**CPU INT8：双击 `StartAudioRecognitionCPU.bat`**，默认使用 `small` 模型和 8 个 CPU 线程，与上次 benchmark 的 CPU 配置一致。不需要 NVIDIA 驱动，首次安装也不会下载 NVIDIA 专用依赖。可通过 `BILI_TRANSCRIBER_MODEL` 和 `BILI_TRANSCRIBER_CPU_THREADS` 覆盖模型与线程数。CPU、CUDA、NPU 服务均使用 `127.0.0.1:8765`，同时只启动一个即可。
 
 首次配置时执行：
 

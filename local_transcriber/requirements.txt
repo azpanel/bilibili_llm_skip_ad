@@ -1,4 +1,3 @@
--r requirements-common.txt
-faster-whisper>=1.1,<2
+-r requirements-cpu.txt
 nvidia-cublas-cu12>=12.1,<13
 nvidia-cudnn-cu12>=9,<10
