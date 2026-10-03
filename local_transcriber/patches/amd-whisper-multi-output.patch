@@ -1,8 +1,217 @@
+diff --git a/examples/cli/CMakeLists.txt b/examples/cli/CMakeLists.txt
+index 3a73776c..add3056b 100644
+--- a/examples/cli/CMakeLists.txt
++++ b/examples/cli/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(TARGET whisper-cli)
+ add_executable(${TARGET} cli.cpp)
+ 
+ include(DefaultTargetOptions)
++set_target_properties(${TARGET} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+ 
+ target_link_libraries(${TARGET} PRIVATE common whisper ${FFMPEG_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
+ 
+diff --git a/examples/cli/cli.cpp b/examples/cli/cli.cpp
+index 4e84c1b2..89f73023 100644
+--- a/examples/cli/cli.cpp
++++ b/examples/cli/cli.cpp
+@@ -3,6 +3,23 @@
+ 
+ #include "whisper.h"
+ #include "grammar-parser.h"
++#include "json.hpp"
++#include <filesystem>
++#include <iostream>
++#include <memory>
++#define MA_NO_DEVICE_IO
++#define MA_NO_THREADING
++#define MA_NO_ENCODING
++#define MA_NO_GENERATION
++#define MA_NO_RESOURCE_MANAGER
++#define MA_NO_NODE_GRAPH
++#include "miniaudio.h"
++#ifdef _WIN32
++#include <io.h>
++#include <fcntl.h>
++#else
++#include <unistd.h>
++#endif
+ 
+ #include <cmath>
+ #include <algorithm>
+@@ -53,6 +70,7 @@ struct whisper_params {
+     float temperature     = 0.0f;
+     float temperature_inc = 0.2f;
+ 
++    bool bili_worker     = false;
+     bool debug_mode      = false;
+     bool translate       = false;
+     bool detect_language = false;
+@@ -152,6 +170,7 @@ static bool whisper_params_parse(int argc, char ** argv, whisper_params & params
+             exit(0);
+         }
+         #define ARGV_NEXT (((i + 1) < argc) ? argv[++i] : requires_value_error(arg))
++        else if (arg == "--bili-worker") { params.bili_worker = true; }
+         else if (arg == "-t"    || arg == "--threads")              { params.n_threads       = std::stoi(ARGV_NEXT); }
+         else if (arg == "-p"    || arg == "--processors")           { params.n_processors    = std::stoi(ARGV_NEXT); }
+         else if (arg == "-ot"   || arg == "--offset-t")             { params.offset_t_ms     = std::stoi(ARGV_NEXT); }
+@@ -925,6 +944,135 @@ static void output_lrc(struct whisper_context * ctx, std::ofstream & fout, const
+ 
+ static void cb_log_disable(enum ggml_log_level , const char * , void * ) { }
+ 
++
++// Private versioned pipe protocol. Keep runtime stdout separate from protocol output.
++struct bili_channel {
++    FILE * pipe;
++    bool npu = false;
++    std::string id;
++    int progress = -1;
++    void send(nlohmann::json event) {
++        event["version"] = 1;
++        if (!id.empty()) event["id"] = id;
++        const auto text = event.dump() + "\n";
++        if (fwrite(text.data(), 1, text.size(), pipe) != text.size() || fflush(pipe)) {
++            throw std::runtime_error("worker protocol pipe closed");
++        }
++    }
++    ~bili_channel() { if (pipe) fclose(pipe); }
++};
++
++static int bili_worker_main(whisper_params params) {
++#ifdef _WIN32
++    const int fd = _dup(_fileno(stdout));
++    if (fd == -1) return 11;
++    FILE * pipe = _fdopen(fd, "wb");
++    if (!pipe) { _close(fd); return 11; }
++    if (_dup2(_fileno(stderr), _fileno(stdout)) != 0) { fclose(pipe); return 11; }
++#else
++    const int fd = dup(fileno(stdout));
++    if (fd == -1) return 11;
++    FILE * pipe = fdopen(fd, "w");
++    if (!pipe) { close(fd); return 11; }
++    if (dup2(fileno(stderr), fileno(stdout)) == -1) { fclose(pipe); return 11; }
++#endif
++    bili_channel channel{pipe};
++    whisper_log_set([](ggml_log_level, const char * text, void * user) {
++        auto & ch = *static_cast<bili_channel *>(user);
++        if (strstr(text, "Vitis AI model loaded")) ch.npu = true;
++        fputs(text, stderr);
++        fflush(stderr);
++    }, &channel);
++    auto cparams = whisper_context_default_params();
++    cparams.use_gpu = false;
++    cparams.flash_attn = params.flash_attn;
++    std::unique_ptr<whisper_context, decltype(&whisper_free)> ctx(
++        whisper_init_from_file_with_params(params.model.c_str(), cparams), whisper_free);
++    try {
++        if (!ctx || !channel.npu) throw std::runtime_error("Vitis AI initialization failed; CPU fallback is prohibited");
++        channel.send({{"type", "ready"}, {"npu", true}});
++        std::string line;
++        while (std::getline(std::cin, line)) {
++            channel.id.clear();
++            channel.progress = -1;
++            const auto request = nlohmann::json::parse(line);
++            if (request.at("version").get<int>() != 1) throw std::runtime_error("unsupported protocol version");
++            channel.id = request.at("id").get<std::string>();
++            const auto wav = request.at("wav").get<std::string>();
++            const auto result = request.at("result").get<std::string>();
++            params.language = request.at("language").get<std::string>();
++            if (params.language != "auto" && whisper_lang_id(params.language.c_str()) < 0)
++                throw std::runtime_error("unknown language");
++            if (!whisper_is_multilingual(ctx.get())) params.language = "en";
++
++            // u8path avoids the narrow Windows file API used by the ordinary CLI.
++            std::ifstream audio(std::filesystem::u8path(wav), std::ios::binary);
++            if (!audio) throw std::runtime_error("cannot open WAV");
++            std::vector<char> bytes((std::istreambuf_iterator<char>(audio)), {});
++            audio.close(); // Release the WAV before publishing a completed result.
++            auto config = ma_decoder_config_init(ma_format_f32, 1, WHISPER_SAMPLE_RATE);
++            ma_uint64 count = 0;
++            void * decoded = nullptr;
++            if (ma_decode_memory(bytes.data(), bytes.size(), &config, &count, &decoded) != MA_SUCCESS)
++                throw std::runtime_error("cannot decode WAV");
++            auto release = [](void * ptr) { ma_free(ptr, nullptr); };
++            std::unique_ptr<void, decltype(release)> pcm(decoded, release);
++            if (count > INT_MAX) throw std::runtime_error("WAV is too long");
++
++            auto wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
++            wparams.strategy = params.beam_size > 1 ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY;
++            wparams.n_threads = params.n_threads;
++            wparams.language = params.language.c_str();
++            // Clears request history once, while preserving context within this request.
++            wparams.no_context = true;
++            wparams.print_realtime = wparams.print_progress = wparams.print_timestamps = false;
++            wparams.greedy.best_of = params.best_of;
++            wparams.beam_search.beam_size = params.beam_size;
++            wparams.temperature = params.temperature;
++            wparams.temperature_inc = params.no_fallback ? 0.0f : params.temperature_inc;
++            wparams.entropy_thold = params.entropy_thold;
++            wparams.logprob_thold = params.logprob_thold;
++            wparams.no_speech_thold = params.no_speech_thold;
++            wparams.suppress_nst = params.suppress_nst;
++            wparams.vad = true;
++            wparams.vad_model_path = params.vad_model.c_str();
++            wparams.vad_params.threshold = params.vad_threshold;
++            wparams.vad_params.min_speech_duration_ms = params.vad_min_speech_duration_ms;
++            wparams.vad_params.min_silence_duration_ms = params.vad_min_silence_duration_ms;
++            wparams.vad_params.max_speech_duration_s = params.vad_max_speech_duration_s;
++            wparams.vad_params.speech_pad_ms = params.vad_speech_pad_ms;
++            wparams.vad_params.samples_overlap = params.vad_samples_overlap;
++            wparams.progress_callback_user_data = &channel;
++            wparams.progress_callback = [](whisper_context *, whisper_state *, int progress, void * user) {
++                auto & ch = *static_cast<bili_channel *>(user);
++                progress = std::max(0, std::min(100, progress));
++                if (progress > ch.progress) {
++                    ch.progress = progress;
++                    ch.send({{"type", "progress"}, {"progress", progress}});
++                }
++            };
++            whisper_reset_timings(ctx.get());
++            if (whisper_full(ctx.get(), wparams, static_cast<float *>(pcm.get()), int(count)))
++                throw std::runtime_error("NPU inference failed");
++            std::ofstream out(std::filesystem::u8path(result), std::ios::binary);
++            if (!out) throw std::runtime_error("cannot open result file");
++            output_json(ctx.get(), out, params, {});
++            out.close();
++            if (!out) throw std::runtime_error("cannot write result file");
++            whisper_print_timings(ctx.get());
++            channel.send({{"type", "result"}});
++        }
++    } catch (const std::exception & error) {
++        try { channel.send({{"type", "error"}, {"message", error.what()}}); } catch (...) {}
++        ctx.reset();
++        whisper_log_set(nullptr, nullptr);
++        return 12;
++    }
++    ctx.reset();
++    whisper_log_set(nullptr, nullptr);
++    return 0;
++}
++
+ int main(int argc, char ** argv) {
+     ggml_backend_load_all();
+ 
+@@ -971,6 +1119,8 @@ int main(int argc, char ** argv) {
+         return 1;
+     }
+ 
++    if (params.bili_worker) return bili_worker_main(params);
++
+     // remove non-existent files
+     for (auto it = params.fname_inp.begin(); it != params.fname_inp.end();) {
+         const auto fname_inp = it->c_str();
 diff --git a/src/vitisai/whisper-vitisai-encoder.cpp b/src/vitisai/whisper-vitisai-encoder.cpp
-index a6d20a88..729e3355 100644
+index a6d20a88..1b66e81a 100644
 --- a/src/vitisai/whisper-vitisai-encoder.cpp
 +++ b/src/vitisai/whisper-vitisai-encoder.cpp
-@@ -187,10 +187,41 @@ int whisper_vitisai_encode(struct whisper_vitisai_context * ctx, struct ggml_ten
+@@ -21,6 +21,7 @@ struct whisper_vitisai_context {
+     std::shared_ptr<flexmlrt::client::Model> runner;
+     uint8_t * fbs_buffer;
+     size_t fbs_buffer_size;
++    std::vector<std::vector<uint8_t>> output_storage;
+ };
+ 
+ // Function to mmap rai file for Linux and MapViewOfFile for Windows
+@@ -187,10 +188,45 @@ int whisper_vitisai_encode(struct whisper_vitisai_context * ctx, struct ggml_ten
      input_tensors = model->getIOTensors("input", false);
      output_tensors = model->getIOTensors("output", false);
  
@@ -18,7 +227,8 @@ index a6d20a88..729e3355 100644
 +    // Output 0 can be much larger than embd_enc. Allocate every output and
 +    // select the hidden state by its shape instead of assuming its position.
 +    size_t hidden_index = output_tensors.size();
-+    std::vector<std::vector<uint8_t>> output_storage(output_tensors.size());
++    auto & output_storage = ctx->output_storage;
++    output_storage.resize(output_tensors.size());
 +    for (size_t i = 0; i < output_tensors.size(); ++i) {
 +        const auto & metadata = output_tensors[i].getMetadata();
 +        const bool hidden = metadata.type == flexmlrt::client::DataType::Float32 &&
@@ -33,7 +243,10 @@ index a6d20a88..729e3355 100644
 +            hidden_index = i;
 +            output_tensors[i].data = out->data;
 +        } else {
-+            output_storage[i].resize(metadata.size);
++            if (output_storage[i].size() != metadata.size) {
++                output_storage[i].resize(metadata.size);
++                std::fprintf(stderr, "bili_encoder_buffer: allocated %zu bytes for output %zu\n", metadata.size, i);
++            }
 +            output_tensors[i].data = output_storage[i].data();
 +        }
 +    }
@@ -47,7 +260,7 @@ index a6d20a88..729e3355 100644
      try {
          model->forward(input_tensors, output_tensors);
 diff --git a/src/whisper.cpp b/src/whisper.cpp
-index aa8be2b2..22468ce7 100644
+index aa8be2b2..28ab7fcc 100644
 --- a/src/whisper.cpp
 +++ b/src/whisper.cpp
 @@ -2426,7 +2426,9 @@ static bool whisper_encode_internal(
@@ -61,3 +274,12 @@ index aa8be2b2..22468ce7 100644
  #elif defined(WHISPER_USE_OPENVINO)
              whisper_openvino_encode(wstate.ctx_openvino, mel, wstate.embd_enc);
  #endif
+@@ -7818,6 +7820,8 @@ int whisper_full(
+                    const float * samples,
+                            int   n_samples) {
+ 
++    // Independent requests must not inherit temperature-fallback RNG state.
++    ctx->state->decoders[0].rng = std::mt19937(0);
+     std::vector<float> vad_samples;
+     if (params.vad) {
+         WHISPER_LOG_INFO("%s: VAD is enabled, processing speech segments only\n", __func__);

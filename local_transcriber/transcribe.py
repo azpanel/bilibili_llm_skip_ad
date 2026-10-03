@@ -51,6 +51,10 @@ class Transcriber:
         if self.device == "cuda":
             self._cuda_dll_handles = _configure_cuda_dlls()
 
+    async def close(self):
+        if self._npu:
+            await self._npu.close()
+
     def health(self) -> dict:
         if self._npu:
             return self._npu.health()

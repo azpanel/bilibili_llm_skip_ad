@@ -125,6 +125,7 @@ async def lifespan(_app: FastAPI):
             await cleanup_task
         for job in list(manager.jobs.values()):
             await manager.cancel(job.id)
+        await manager.transcriber.close()
         _dashboard.stop()
 
 

@@ -73,12 +73,33 @@ $changes = & git -C $source status --porcelain
 $patchFile = Join-Path $root 'local_transcriber\patches\amd-whisper-multi-output.patch'
 if ($changes) {
     $head = & git -C $source rev-parse HEAD
-    $actualDiff = (& git -C $source diff --no-ext-diff --binary) -join "`n"
+    $actualDiff = (& git -C $source diff --no-ext-diff --binary --abbrev=8) -join "`n"
     $expectedDiff = (Get-Content -LiteralPath $patchFile -Raw).Replace("`r`n", "`n")
-    if ($head -ne $revision -or $actualDiff.TrimEnd() -ne $expectedDiff.TrimEnd()) {
+    $legacyPatch = Join-Path $root 'local_transcriber\patches\amd-whisper-multi-output-v1.patch'
+    $legacyDiff = (Get-Content -LiteralPath $legacyPatch -Raw).Replace("`r`n", "`n")
+    & git -C $source diff --cached --quiet
+    $stagedChanges = $LASTEXITCODE -ne 0
+    $untracked = & git -C $source ls-files --others --exclude-standard
+    if ($head -ne $revision -or $stagedChanges -or $untracked) {
         throw "Unexpected local changes in $source; preserve them before rerunning setup."
     }
-    Write-Host 'Verified AMD encoder multi-output compatibility patch.'
+    if ($actualDiff.TrimEnd() -eq $legacyDiff.TrimEnd()) {
+        & git -C $source apply --reverse --check $legacyPatch
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot safely upgrade the previous NPU patch.' }
+        & git -C $source apply --reverse $legacyPatch
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot remove the previous NPU patch.' }
+        & git -C $source apply $patchFile
+        if ($LASTEXITCODE -ne 0) {
+            & git -C $source apply $legacyPatch
+            if ($LASTEXITCODE -ne 0) { throw 'NPU patch upgrade and restoration both failed; inspect the source checkout.' }
+            throw 'NPU patch upgrade failed; the previous patch was restored.'
+        }
+        Write-Host 'Upgraded the previous NPU patch to the persistent worker.'
+    } elseif ($actualDiff.TrimEnd() -ne $expectedDiff.TrimEnd()) {
+        throw "Unexpected local changes in $source; preserve them before rerunning setup."
+    } else {
+        Write-Host 'Verified AMD encoder buffers and persistent worker patch.'
+    }
 } else {
     & git -C $source checkout $revision
     if ($LASTEXITCODE -ne 0) { throw 'Cannot check out the pinned AMD whisper.cpp revision' }

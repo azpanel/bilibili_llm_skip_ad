@@ -16,16 +16,16 @@ if not exist "%PYTHON%" (
 )
 
 set "REQUIREMENTS=local_transcriber\requirements.txt"
-set "CHECK_IMPORTS=import fastapi, uvicorn, faster_whisper, imageio_ffmpeg, truststore, opencc, rich"
 if /i "%BILI_TRANSCRIBER_DEVICE%"=="cpu" set "REQUIREMENTS=local_transcriber\requirements-cpu.txt"
 if /i "%BILI_TRANSCRIBER_DEVICE%"=="npu" (
     set "REQUIREMENTS=local_transcriber\requirements-common.txt"
-    set "CHECK_IMPORTS=import fastapi, uvicorn, imageio_ffmpeg, truststore, opencc, rich"
 )
-"%PYTHON%" -c "%CHECK_IMPORTS%" >nul 2>&1
+"%PYTHON%" -m local_transcriber.check_dependencies >nul 2>&1
 if errorlevel 1 (
     echo [Setup] Installing Python dependencies. This may take several minutes...
     "%PYTHON%" -m pip install --disable-pip-version-check -r "%REQUIREMENTS%"
+    if errorlevel 1 goto setup_failed
+    "%PYTHON%" -m local_transcriber.check_dependencies
     if errorlevel 1 goto setup_failed
 )
 

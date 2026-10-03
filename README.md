@@ -21,6 +21,8 @@ Manifest V3 Chrome 扩展：从 B 站视频已有字幕中识别广告/推广时
 
 **CPU INT8：双击 `StartAudioRecognitionCPU.bat`**，默认使用 `small` 模型和 8 个 CPU 线程，与上次 benchmark 的 CPU 配置一致。不需要 NVIDIA 驱动，首次安装也不会下载 NVIDIA 专用依赖。可通过 `BILI_TRANSCRIBER_MODEL` 和 `BILI_TRANSCRIBER_CPU_THREADS` 覆盖模型与线程数。CPU、CUDA、NPU 服务均使用 `127.0.0.1:8765`，同时只启动一个即可。
 
+各入口共用 Python 虚拟环境。切换到 CUDA 时，启动脚本会额外检查 NVIDIA cuBLAS、cuDNN 包和 DLL，缺失依赖时自动安装，并在启动前重新校验。
+
 首次配置时执行：
 
 ```bash
@@ -76,14 +78,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\SetupNPU.ps1 -RuntimeArchi
 | `BILI_TRANSCRIBER_NPU_CLI` | `.local/amd-whisper/build/bin/Release/whisper-cli.exe` |
 | `BILI_TRANSCRIBER_NPU_MODEL` | `local_transcriber/models/ggml-small.bin` 的绝对路径 |
 | `BILI_TRANSCRIBER_NPU_VAD_MODEL` | `local_transcriber/models/ggml-silero-v6.2.0.bin` 的绝对路径 |
-| `BILI_TRANSCRIBER_NPU_TIMEOUT` | 每个范围转录超时，默认 840 秒 |
+| `BILI_TRANSCRIBER_NPU_TIMEOUT` | 每个范围推理超时，默认 840 秒，包含必要的模型冷启动时间；FFmpeg 转码另限 600 秒 |
 | `BILI_TRANSCRIBER_CPU_THREADS` | CPU 解码线程数，0 使用 whisper.cpp 默认值 |
 
-更换模型时，需要将同名 `-encoder-vitisai.rai` 放在 `.bin` 旁边；准备脚本只下载 `small`。NPU 后端不使用 CUDA 的计算类型、设备索引及 workers 设置。模型不跨范围常驻，每个范围单独启动并加载后端；首轮耗时可能更长。
+更换模型时，需要将同名 `-encoder-vitisai.rai` 放在 `.bin` 旁边；准备脚本只下载 `small`。NPU 后端不使用 CUDA 的计算类型、设备索引及 workers 设置。首次识别时启动常驻 worker，跨范围、跨视频复用 Whisper、NPU 和 VAD 模型；连续空闲 5 分钟后释放，下次请求重新加载。等待“继续”也计入空闲时间。请求之间清除文本上下文和随机采样状态，保留单次请求内部的上下文行为。
 
-准备脚本会应用仓库内的 AMD 编码器兼容性补丁：当前官方 `.rai` 包含隐藏状态和额外的 K/V 缓存输出，补丁按形状选择隐藏状态，并为其他输出分配缓冲区，修复原适配器假设第一个输出就是隐藏状态造成的越界崩溃。编码失败会返回错误。重新执行脚本会校验并保留此补丁，遇到其他源码改动会停止，以免覆盖修改。
+准备脚本会应用仓库内的 AMD 编码器兼容性补丁：当前官方 `.rai` 包含隐藏状态和额外的 K/V 缓存输出，补丁按形状选择隐藏状态，并在编码器上下文中复用其他输出的缓冲区，避免每次编码重新分配和清零。编码失败会返回错误。
 
-`GET /v1/health` 保留原字段，并增加 `backend`、`device`、`ready`、`initialized`；NPU 还返回 `missing` 文件清单。`ready` 表示平台和所需文件检查通过，**不代表已验证硬件推理**。实际运行出现“AMD NPU 编码器初始化成功”日志且转录成功，才说明 NPU 后端工作；`initialized` 表示最近一次尝试已成功初始化。初始化失败会报告错误，不悄悄回退 CPU。取消和超时会终止子进程，并清理任务音频及输出文件。
+**旧版 NPU 用户需要重新运行 `SetupNPU.ps1`。** 脚本会安全升级上一版已知补丁，重复执行会校验并复用当前补丁；遇到未知源码改动、暂存改动或未跟踪文件会停止。现有 `BILI_TRANSCRIBER_NPU_CLI` 配置继续有效，但指定的二进制必须支持新版 `--bili-worker` 协议；普通 CLI 单次运行方式仍可用。worker 使用本机管道通信，不增加监听端口。
+
+`GET /v1/health` 保留原字段，并增加 `backend`、`device`、`ready`、`initialized`；NPU 还返回 `missing` 文件清单。`ready` 表示平台和所需文件检查通过，**不代表已验证硬件推理**。实际运行出现“AMD NPU 编码器初始化成功”日志且转录成功，才说明 NPU 后端工作；`initialized` 表示当前存活 worker 已完成 NPU 初始化，空闲释放或进程退出后变为 `false`。初始化失败会报告错误，不悄悄回退 CPU。取消正在推理的任务、推理超时或协议异常会终止并回收 worker，清理任务音频及输出文件；当前任务不自动重试，下一次任务重新加载。关闭服务会回收 worker，Windows 进程 Job Object 同时保障父进程异常退出时终止子进程。
 
 安装完成后应使用中文音频实测，结合任务管理器 NPU 活动核对，并记录冷启动/后续耗时。官方实现说明见 [AMD whisper.cpp](https://github.com/amd/whisper.cpp#amd-ryzen-ai-support-for-npu)。音频仍在本机处理，字幕仍按扩展配置发送到 OpenRouter。
 

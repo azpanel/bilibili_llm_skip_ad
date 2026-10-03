@@ -18,6 +18,7 @@ class NpuTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.backend = NpuBackend("small", 1, 2)
+        self.addAsyncCleanup(self.backend.close)
         for attr, filename in (("cli", "whisper-cli.exe"), ("model", "ggml-small.bin"),
                                ("encoder", "ggml-small-encoder-vitisai.rai"), ("vad", "vad.bin")):
             path = self.root / filename
@@ -63,35 +64,110 @@ class NpuTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TranscriptionError, "文件缺失"):
             self.backend.validate()
 
-    async def test_run_progress_and_real_npu_marker(self):
-        result_path = Path(str(self.wav.with_suffix(".npu")) + ".json")
+    def fake_worker(self, mode="ok"):
+        original = asyncio.create_subprocess_exec
+        async def spawn(*args, **kwargs):
+            self.assertIn("--bili-worker", args)
+            return await original(sys.executable, str(Path(__file__).with_name("fake_npu_worker.py")), mode, **kwargs)
+        return patch("local_transcriber.npu.asyncio.create_subprocess_exec", side_effect=spawn)
+
+    async def test_run_progress_reuse_and_request_isolation(self):
         progress = AsyncMock()
-
-        async def execute(command, **kwargs):
-            self.assertEqual(command[command.index("-f") + 1], self.wav)
-            self.assertEqual(command[command.index("-l") + 1], "zh")
-            self.assertIn("--vad", command)
-            self.assertEqual(kwargs["env"]["OVERRIDE_VITISAI_MODEL_PATH"], str(self.backend.encoder))
-            await kwargs["on_line"]("whisper_init_state: Vitis AI model loaded")
-            await kwargs["on_line"]("whisper_print_progress_callback: progress = 50%")
-            await kwargs["on_line"]("whisper_print_progress_callback: progress = 20%")
-            result_path.write_text('{"transcription": []}', encoding="utf-8")
-
-        with patch.object(self.backend, "_execute", side_effect=execute):
-            self.assertEqual(await self.backend.run(self.wav, "zh", progress), [])
+        with self.fake_worker() as spawn:
+            first = await self.backend.run(self.wav, "first", progress)
+            process = self.backend._process
+            second = await self.backend.run(self.wav, "second")
+        self.assertEqual(spawn.call_count, 1)
+        self.assertIs(self.backend._process, process)
+        self.assertEqual(first[0]["text"], "first")
+        self.assertEqual(second[0]["text"], "second")
         self.assertEqual([call.args[0] for call in progress.await_args_list], [1, 1, 2])
-        self.assertTrue(self.backend.initialized)
-        self.assertFalse(result_path.exists())
+        self.assertTrue(self.backend.health()["initialized"])
+        self.assertFalse(Path(str(self.wav.with_suffix(".npu")) + ".json").exists())
+        await self.backend.close()
+        self.assertIsNotNone(process.returncode)
+        self.assertFalse(self.backend.health()["initialized"])
 
-    async def test_cpu_binary_is_rejected(self):
-        with patch.object(self.backend, "_execute", new_callable=AsyncMock):
-            with self.assertRaisesRegex(TranscriptionError, "Vitis AI"):
-                await self.backend.run(self.wav, "zh")
+    async def test_errors_reap_worker(self):
+        for mode in ("cpu", "old", "bad", "wrong_id", "error", "crash"):
+            with self.subTest(mode=mode), self.fake_worker(mode):
+                with self.assertRaises(TranscriptionError):
+                    await self.backend.run(self.wav, "zh")
+                self.assertIsNone(self.backend._process)
+                self.assertIsNone(self.backend._directory)
+                self.assertFalse(self.backend.initialized)
 
     async def test_run_timeout_message(self):
-        with patch.object(self.backend, "_execute", side_effect=asyncio.TimeoutError):
-            with self.assertRaisesRegex(TranscriptionError, "进程已终止"):
-                await self.backend.run(self.wav, "zh")
+        for mode in ("startup_timeout", "hang"):
+            with self.subTest(mode=mode), self.fake_worker(mode):
+                self.backend.timeout = .25
+                with self.assertRaisesRegex(TranscriptionError, "0.25"):
+                    await self.backend.run(self.wav, "zh")
+                self.assertIsNone(self.backend._process)
+
+    async def test_cancel_then_restart(self):
+        started = asyncio.Event()
+        async def progress(seconds):
+            started.set()
+        with self.fake_worker("hang"):
+            task = asyncio.create_task(self.backend.run(self.wav, "zh", progress))
+            await asyncio.wait_for(started.wait(), 5)
+            process = self.backend._process
+            directory = Path(self.backend._directory.name)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNotNone(process.returncode)
+        self.assertFalse(directory.exists())
+        with self.fake_worker():
+            self.assertTrue(await self.backend.run(self.wav, "zh"))
+
+    async def test_idle_release_restart_and_serial_requests(self):
+        self.backend.idle_seconds = .05
+        with self.fake_worker() as spawn:
+            result = await asyncio.gather(self.backend.run(self.wav, "one"), self.backend.run(self.wav, "two"))
+            self.assertEqual([v[0]["text"] for v in result], ["one", "two"])
+            self.assertEqual(spawn.call_count, 1)
+            process = self.backend._process
+            await asyncio.sleep(.15)
+            self.assertIsNotNone(process.returncode)
+            self.assertFalse(self.backend.health()["initialized"])
+            await self.backend.run(self.wav, "three")
+            self.assertEqual(spawn.call_count, 2)
+
+    async def test_request_arrives_while_idle_release_waits_for_lock(self):
+        self.backend.idle_seconds = .02
+        with self.fake_worker() as spawn:
+            await self.backend.run(self.wav, "one")
+            process = self.backend._process
+            async with self.backend._lock:
+                await asyncio.sleep(.05)
+                request = asyncio.create_task(self.backend.run(self.wav, "two"))
+                await asyncio.sleep(0)
+            self.assertEqual((await request)[0]["text"], "two")
+            self.assertIsNotNone(process.returncode)
+            self.assertEqual(spawn.call_count, 2)
+
+    async def test_cancellation_during_spawn_reaps_process(self):
+        original = asyncio.create_subprocess_exec
+        spawned, release = asyncio.Event(), asyncio.Event()
+        processes = []
+        async def spawn(*args, **kwargs):
+            process = await original(sys.executable, str(Path(__file__).with_name("fake_npu_worker.py")), "ok", **kwargs)
+            processes.append(process)
+            spawned.set()
+            await release.wait()
+            return process
+        with patch("local_transcriber.npu.asyncio.create_subprocess_exec", side_effect=spawn):
+            task = asyncio.create_task(self.backend.run(self.wav, "zh"))
+            await asyncio.wait_for(spawned.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(.01)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNotNone(processes[0].returncode)
+        self.assertIsNone(self.backend._directory)
 
     async def test_range_offset_applied_once_without_loading_cuda(self):
         with patch("local_transcriber.transcribe._configure_cuda_dlls") as cuda:
