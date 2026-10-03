@@ -28,7 +28,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-以后直接双击项目根目录的 `启动本机语音识别.bat` 即可启动服务。也可以在项目根目录执行：
+以后直接双击项目根目录的 `StartAudioRecognition.bat` 即可启动服务。也可以在项目根目录执行：
 
 ```bash
 local_transcriber\\.venv\\Scripts\\python.exe -m uvicorn local_transcriber.app:app --app-dir . --host 127.0.0.1 --port 8765
@@ -49,6 +49,41 @@ python -m unittest discover local_transcriber/tests
 ```
 
 （当前仓库的 Node 测试仍使用 `npm test`。）
+
+### AMD NPU（Windows / Ryzen AI 300 系列）
+
+新增独立入口 `StartAudioRecognitionNPU.bat`，使用 AMD 官方 whisper.cpp 的 VitisAI 后端。编码器运行在 NPU，解码和 VAD 使用 CPU；原 CUDA/CPU 启动入口保留。普通 faster-whisper 或普通 whisper.cpp 构建不能替代此后端。
+
+准备条件：Python 3.10+、Git、Visual Studio 2022 的“使用 C++ 的桌面开发”（含 CMake）、AMD NPU 驱动 `.280` 或更新版本，以及 [AMD FlexML 1.7 运行库](https://account.amd.com/en/forms/downloads/ryzenai-eula-public-xef.html?filename=flexmlrt1.7.0-win.zip)。下载页如要求登录或接受许可，请在浏览器完成。
+
+在项目根目录运行（把运行库路径改为实际下载位置）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\SetupNPU.ps1 -RuntimeArchive "$env:USERPROFILE\Downloads\flexmlrt1.7.0-win.zip" -Proxy http://127.0.0.1:10808
+```
+
+代理参数可省略；已解压的运行库可改用 `-RuntimeDirectory 'C:\path\flexmlrt'`（该目录内应有 `setup.bat`）。只下载模型可使用 `-ModelsOnly`。脚本固定源码与模型版本，校验模型 SHA256，重复运行会复用已校验的文件；不修改系统代理或 PowerShell 的持久执行策略。运行库、源码和编译产物保存在 `.local/`，模型保存在 `local_transcriber/models/`，均不提交 Git。
+
+准备成功后双击 **`StartAudioRecognitionNPU.bat`**。首次启动自动安装公共 Python 依赖，不要求 faster-whisper/NVIDIA 包。服务地址仍为 `http://127.0.0.1:8765`，不能与原服务同时占用同一端口。
+
+默认中文、多语言 `small` 模型、`beam_size=1`，保留时间范围、分段继续、简体中文及 VAD（500ms 静音、200ms 边界）。以下可选环境变量用于自定义安装：
+
+| 变量 | 用途 / 默认值 |
+| --- | --- |
+| `BILI_TRANSCRIBER_DEVICE` | `npu`（专用启动脚本自动设置） |
+| `BILI_TRANSCRIBER_NPU_CLI` | `.local/amd-whisper/build/bin/Release/whisper-cli.exe` |
+| `BILI_TRANSCRIBER_NPU_MODEL` | `local_transcriber/models/ggml-small.bin` 的绝对路径 |
+| `BILI_TRANSCRIBER_NPU_VAD_MODEL` | `local_transcriber/models/ggml-silero-v6.2.0.bin` 的绝对路径 |
+| `BILI_TRANSCRIBER_NPU_TIMEOUT` | 每个范围转录超时，默认 840 秒 |
+| `BILI_TRANSCRIBER_CPU_THREADS` | CPU 解码线程数，0 使用 whisper.cpp 默认值 |
+
+更换模型时，需要将同名 `-encoder-vitisai.rai` 放在 `.bin` 旁边；准备脚本只下载 `small`。NPU 后端不使用 CUDA 的计算类型、设备索引及 workers 设置。模型不跨范围常驻，每个范围单独启动并加载后端；首轮耗时可能更长。
+
+准备脚本会应用仓库内的 AMD 编码器兼容性补丁：当前官方 `.rai` 包含隐藏状态和额外的 K/V 缓存输出，补丁按形状选择隐藏状态，并为其他输出分配缓冲区，修复原适配器假设第一个输出就是隐藏状态造成的越界崩溃。编码失败会返回错误。重新执行脚本会校验并保留此补丁，遇到其他源码改动会停止，以免覆盖修改。
+
+`GET /v1/health` 保留原字段，并增加 `backend`、`device`、`ready`、`initialized`；NPU 还返回 `missing` 文件清单。`ready` 表示平台和所需文件检查通过，**不代表已验证硬件推理**。实际运行出现“AMD NPU 编码器初始化成功”日志且转录成功，才说明 NPU 后端工作；`initialized` 表示最近一次尝试已成功初始化。初始化失败会报告错误，不悄悄回退 CPU。取消和超时会终止子进程，并清理任务音频及输出文件。
+
+安装完成后应使用中文音频实测，结合任务管理器 NPU 活动核对，并记录冷启动/后续耗时。官方实现说明见 [AMD whisper.cpp](https://github.com/amd/whisper.cpp#amd-ryzen-ai-support-for-npu)。音频仍在本机处理，字幕仍按扩展配置发送到 OpenRouter。
 
 
 ## 隐私与调试

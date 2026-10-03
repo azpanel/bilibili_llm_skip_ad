@@ -1,0 +1,63 @@
+diff --git a/src/vitisai/whisper-vitisai-encoder.cpp b/src/vitisai/whisper-vitisai-encoder.cpp
+index a6d20a88..729e3355 100644
+--- a/src/vitisai/whisper-vitisai-encoder.cpp
++++ b/src/vitisai/whisper-vitisai-encoder.cpp
+@@ -187,10 +187,41 @@ int whisper_vitisai_encode(struct whisper_vitisai_context * ctx, struct ggml_ten
+     input_tensors = model->getIOTensors("input", false);
+     output_tensors = model->getIOTensors("output", false);
+ 
+-    // TODO: add assert checks for tensor numbers and shapes
++    if (input_tensors.size() != 1 || !mel->data || !out->data ||
++        input_tensors[0].getMetadata().type != flexmlrt::client::DataType::Float32 ||
++        input_tensors[0].getMetadata().size != ggml_nbytes(mel)) {
++        std::fprintf(stderr, "%s: incompatible encoder input metadata\n", __func__);
++        return 0;
++    }
+ 
++    // Current AMD exports include K/V caches in addition to the hidden state.
++    // Output 0 can be much larger than embd_enc. Allocate every output and
++    // select the hidden state by its shape instead of assuming its position.
++    size_t hidden_index = output_tensors.size();
++    std::vector<std::vector<uint8_t>> output_storage(output_tensors.size());
++    for (size_t i = 0; i < output_tensors.size(); ++i) {
++        const auto & metadata = output_tensors[i].getMetadata();
++        const bool hidden = metadata.type == flexmlrt::client::DataType::Float32 &&
++            metadata.size == ggml_nbytes(out) && metadata.shape.size() == 3 &&
++            metadata.shape[0] == 1 && metadata.shape[1] == out->ne[1] &&
++            metadata.shape[2] == out->ne[0];
++        if (hidden) {
++            if (hidden_index != output_tensors.size()) {
++                std::fprintf(stderr, "%s: ambiguous encoder hidden-state output\n", __func__);
++                return 0;
++            }
++            hidden_index = i;
++            output_tensors[i].data = out->data;
++        } else {
++            output_storage[i].resize(metadata.size);
++            output_tensors[i].data = output_storage[i].data();
++        }
++    }
++    if (hidden_index == output_tensors.size()) {
++        std::fprintf(stderr, "%s: no compatible encoder hidden-state output\n", __func__);
++        return 0;
++    }
+     input_tensors[0].data = mel->data;
+-    output_tensors[0].data = out->data;
+ 
+     try {
+         model->forward(input_tensors, output_tensors);
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+index aa8be2b2..22468ce7 100644
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -2426,7 +2426,9 @@ static bool whisper_encode_internal(
+ #if defined(WHISPER_USE_COREML)
+             whisper_coreml_encode(wstate.ctx_coreml, mel->ne[0], mel->ne[1], (float *) mel->data, (float *) wstate.embd_enc->data);
+ #elif defined(WHISPER_USE_VITISAI)
+-            whisper_vitisai_encode(wstate.ctx_vitisai, mel, wstate.embd_enc);
++            if (!whisper_vitisai_encode(wstate.ctx_vitisai, mel, wstate.embd_enc)) {
++                return false;
++            }
+ #elif defined(WHISPER_USE_OPENVINO)
+             whisper_openvino_encode(wstate.ctx_openvino, mel, wstate.embd_enc);
+ #endif

@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,7 @@ class JobManager:
             return self.jobs.get(job_id)
 
     async def cancel(self, job_id: str) -> bool:
+        task = None
         async with self.lock:
             job = self.jobs.get(job_id)
             if not job:
@@ -98,9 +100,13 @@ class JobManager:
                 return True
             if job.task and not job.task.done():
                 job.task.cancel()
+                task = job.task
             job.status = "cancelled"
             job.message = "已取消"
-            return True
+        if task:
+            with suppress(asyncio.CancelledError):
+                await task
+        return True
 
     async def continue_job(self, job_id: str) -> bool:
         async with self.lock:

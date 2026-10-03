@@ -134,7 +134,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["chrome-extension://"], allow_
 
 @app.get("/v1/health")
 async def health():
-    return {"status": "ok", "service": "bilibili-local-transcriber", "version": "0.1.0", "model": MODEL}
+    return {"status": "ok", "service": "bilibili-local-transcriber", "version": "0.1.0", "model": MODEL, **manager.transcriber.health()}
 
 
 @app.post("/v1/transcriptions", status_code=202)

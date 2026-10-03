@@ -34,15 +34,27 @@ class Transcriber:
     def __init__(self, model_name: str = "small", device: str | None = None, compute_type: str | None = None):
         self.model_name = model_name
         self.device = device or os.getenv("BILI_TRANSCRIBER_DEVICE", "cuda")
-        self.compute_type = compute_type or os.getenv("BILI_TRANSCRIBER_COMPUTE_TYPE", "float16")
+        self.compute_type = compute_type or os.getenv("BILI_TRANSCRIBER_COMPUTE_TYPE", "int8" if self.device == "cpu" else "float16")
         self.beam_size = int(os.getenv("BILI_TRANSCRIBER_BEAM_SIZE", "1"))
         self.cpu_threads = int(os.getenv("BILI_TRANSCRIBER_CPU_THREADS", "0"))
         self.num_workers = int(os.getenv("BILI_TRANSCRIBER_NUM_WORKERS", "1"))
         self.device_index = int(os.getenv("BILI_TRANSCRIBER_DEVICE_INDEX", "0"))
         self._model = None
         self._cuda_dll_handles = []
+        self._npu = None
+        if self.device not in {"cuda", "cpu", "npu"}:
+            raise TranscriptionError("BILI_TRANSCRIBER_DEVICE 必须为 cuda、cpu 或 npu")
+        if self.device == "npu":
+            from .npu import NpuBackend
+            self._npu = NpuBackend(model_name, self.beam_size, self.cpu_threads)
+            self.compute_type = "amd-precompiled"
         if self.device == "cuda":
             self._cuda_dll_handles = _configure_cuda_dlls()
+
+    def health(self) -> dict:
+        if self._npu:
+            return self._npu.health()
+        return {"backend": "faster-whisper", "device": self.device, "ready": True, "initialized": self._model is not None}
 
     def _load_model(self):
         if self._model is None:
@@ -59,6 +71,19 @@ class Transcriber:
         return self._model
 
     async def run(self, source: Path, wav_path: Path, language: str = "zh", progress=None, start: float = 0, end: float | None = None) -> list[dict]:
+        if self._npu:
+            self._npu.validate()
+            await self._npu.convert(self._conversion_command(source, wav_path, start, end))
+            result = await self._npu.run(wav_path, language, progress)
+        else:
+            result = await self._run_faster_whisper(source, wav_path, language, progress, start, end)
+        if start:
+            for segment in result:
+                segment["start"] = round(segment["start"] + start, 3)
+                segment["end"] = round(segment["end"] + start, 3)
+        return result
+
+    async def _run_faster_whisper(self, source, wav_path, language, progress, start, end):
         await asyncio.to_thread(self._convert, source, wav_path, start, end)
         model = await asyncio.to_thread(self._load_model)
         updates = queue.Queue()
@@ -79,10 +104,6 @@ class Transcriber:
                 break
             if progress:
                 await progress(seconds)
-        if start:
-            for segment in result:
-                segment["start"] = round(segment["start"] + start, 3)
-                segment["end"] = round(segment["end"] + start, 3)
         return result
 
     def _transcribe(self, model, wav_path: Path, language: str, updates: queue.Queue) -> list[dict]:
@@ -107,6 +128,13 @@ class Transcriber:
 
     @staticmethod
     def _convert(source: Path, target: Path, start: float = 0, end: float | None = None) -> None:
+        command = Transcriber._conversion_command(source, target, start, end)
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        if completed.returncode:
+            raise TranscriptionError(f"FFmpeg 转码失败：{completed.stderr[-500:]}")
+
+    @staticmethod
+    def _conversion_command(source: Path, target: Path, start: float = 0, end: float | None = None) -> list[str]:
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             try:
@@ -120,7 +148,5 @@ class Transcriber:
         command.extend(["-i", str(source)])
         if end is not None and end > start:
             command.extend(["-t", str(end - start)])
-        command.extend(["-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "wav", str(target)])
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=600)
-        if completed.returncode:
-            raise TranscriptionError(f"FFmpeg 转码失败：{completed.stderr[-500:]}")
+        command.extend(["-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", str(target)])
+        return command
