@@ -23,6 +23,10 @@ Manifest V3 Chrome 扩展：从 B 站视频已有字幕中识别广告/推广时
 
 各入口共用 Python 虚拟环境。切换到 CUDA 时，启动脚本会额外检查 NVIDIA cuBLAS、cuDNN 包和 DLL，缺失依赖时自动安装，并在启动前重新校验。
 
+CPU/CUDA 入口启动时会实际解码一段内存中的 WAV，检查 faster-whisper 与 PyAV 的兼容性；失败时自动重新安装依赖。目前限制 `av<19`，因为 faster-whisper 1.2.1 使用的 `metadata_errors` 参数已在 PyAV 19 中移除。
+
+启动脚本会检查虚拟环境中的 Python 是否可运行。若原 Python 已卸载或移动，会自动寻找可用的 Python 3.10+，将旧环境保存在 `.local/venv-backups/`，再重建环境并安装依赖。若 `py` 的默认版本失效，也会尝试其他版本；未找到可用 Python 时会保留旧环境并提示安装。
+
 首次配置时执行：
 
 ```bash
