@@ -87,6 +87,20 @@
                   <div id="model-candidates" class="model-candidates" aria-label="候选模型"></div>
                   <p id="model-help" class="form-hint">填写 OpenRouter 支持的模型标识，例如 <code>deepseek/deepseek-chat</code>。</p>
                 </div>
+                <div class="mb-3">
+                  <label for="region-fallback-model" class="form-label">地区受限时的回退模型</label>
+                  <input id="region-fallback-model" name="regionFallbackModel" type="text" class="form-control" autocomplete="off" spellcheck="false" placeholder="deepseek/deepseek-v4.1-flash-1017" aria-describedby="region-fallback-help">
+                  <p id="region-fallback-help" class="form-hint">每次请求模型前检测 OpenRouter 网络出口地区；CN/HK 下的 OpenAI、Claude、Gemini 模型按预设规则自动回退。回退仅用于本次请求，不修改上方模型。留空保存恢复默认回退模型。</p>
+                </div>
+                <div class="mb-3">
+                  <label for="region-detection-failure-action" class="form-label">地区检测失败时</label>
+                  <select id="region-detection-failure-action" name="regionDetectionFailureAction" class="form-select" aria-describedby="region-detection-help">
+                    <option value="continue">继续使用所选模型（默认）</option>
+                    <option value="fallback">使用回退模型</option>
+                    <option value="stop">停止本次分析</option>
+                  </select>
+                  <p id="region-detection-help" class="form-hint">地区检测超时（5 秒）、网络错误或响应无有效地区时，按此设置处理，并在视频面板提示。长视频每次分片请求前均重新检测。</p>
+                </div>
               </div>
 
               <div id="panel-rules" class="tab-pane fade" role="tabpanel" aria-labelledby="tab-rules" data-panel="rules">

@@ -30,9 +30,47 @@
   let extensionContextInvalidated = false;
   let preferredPanelLayout = null;
   let panelLayoutReady = false;
+  const notifiedRoutingMessages = new Set();
+
+  function routingNotice(routing) {
+    const region = routing.loc === "CN" ? "中国大陆（CN）" : routing.loc === "HK" ? "香港（HK）" : routing.loc;
+    let message = "";
+    if (routing.reason === "region-restricted") message = `检测到${region}，所选模型 ${routing.requestedModel} 受地区限制，本次使用 ${routing.effectiveModel}。`;
+    else if (routing.reason === "fallback-restricted") message = `检测到${region}，所选模型和回退模型均受地区限制，请在设置中修改回退模型。`;
+    else if (routing.reason === "detection-failed-continue") message = `地区检测失败，继续使用所选模型 ${routing.effectiveModel}。`;
+    else if (routing.reason === "detection-failed-fallback") message = `地区检测失败，本次使用回退模型 ${routing.effectiveModel}。`;
+    else if (routing.reason === "detection-failed-stop") message = "地区检测失败，已按设置停止本次分析。";
+    else if (routing.loc) message = `检测到网络出口地区 ${region}，使用所选模型 ${routing.effectiveModel}。`;
+    if (routing.detectionError) message += ` ${routing.detectionError}`;
+    return routing.cached && message ? `缓存结果（以下为当时的检测与模型选择）：${message}` : message;
+  }
+
+  function applyModelRouting(result, append = false) {
+    const entries = Array.isArray(result.modelRouting) ? result.modelRouting : [];
+    state = {
+      ...state,
+      model: result.model === null ? "未发送请求" : result.model || state.model,
+      modelRouting: append ? [...(state.modelRouting || []), ...entries] : entries
+    };
+    for (const routing of entries) {
+      const message = routingNotice(routing);
+      if (!message || routing.reason === "selected" || notifiedRoutingMessages.has(message)) continue;
+      notifiedRoutingMessages.add(message);
+      showToast(message, true);
+    }
+  }
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (message.type === "MODEL_ROUTING_UPDATE") {
+      if (!isCurrentAnalysisRun(message.analysisRunId, message.videoKey)
+        || (message.localRequestId && message.localRequestId !== localRequestId)) return;
+      applyModelRouting({ model: message.routing.effectiveModel, modelRouting: [message.routing] }, true);
+      render();
+      return;
+    }
     if (message.type === "ANALYSIS_RANGE_PROGRESS") {
+      if (message.analysisRunId != null && (!isCurrentAnalysisRun(message.analysisRunId, message.videoKey)
+        || (message.localRequestId && message.localRequestId !== localRequestId))) return;
       const modeLabel = message.mode === "headTail" ? "首尾范围" : `第 ${message.index}/${message.total} 片`;
       state = { ...state, analysis: `正在检查${modeLabel}`, progress: Math.max(70, Math.min(89, 69 + Math.round(message.index / message.total * 20))), progressLabel: `正在检查${modeLabel}`, progressState: "active" };
       render();
@@ -179,6 +217,11 @@
     activeLocalTranscription = null;
     cancelElementWait?.();
     cancelElementWait = null;
+    state = { ...state, modelRouting: [] };
+    notifiedRoutingMessages.clear();
+    clearTimeout(toastTimer);
+    clearTimeout(toastRemovalTimer);
+    document.getElementById(TOAST_ID)?.remove();
   }
 
   function waitForElement(selector, timeoutMs, runId, key) {
@@ -341,6 +384,13 @@
     panel.querySelector("#bili-ai-subtitle").textContent = state.subtitle;
     panel.querySelector("#bili-ai-analysis").textContent = state.analysis;
     panel.querySelector("#bili-ai-model").textContent = state.model;
+    panel.querySelector("#bili-ai-model").title = state.model;
+    const regionNotice = panel.querySelector("#bili-ai-region-notice");
+    const routingMessages = [...new Set((state.modelRouting || []).map(routingNotice).filter(Boolean))];
+    regionNotice.hidden = !routingMessages.length;
+    regionNotice.textContent = routingMessages.join("\n");
+    regionNotice.classList.toggle("bili-ai-region-warning", (state.modelRouting || []).some((routing) => routing.reason !== "selected"));
+    orb.title = [orbLabel(progress), ...routingMessages].join("\n");
 
     const progressView = panel.querySelector("#bili-ai-progress");
     progressView.hidden = state.progressState === "idle";
@@ -460,6 +510,10 @@
 
   function showSavedTime(seconds) {
     const savedSeconds = Math.max(1, Math.round(seconds));
+    showToast(`已跳过广告，为你节省 ${savedSeconds} 秒`);
+  }
+
+  function showToast(message, warning = false) {
     const toastHost = document.getElementById(ROOT_ID) || document.fullscreenElement || document.documentElement;
     let toast = document.getElementById(TOAST_ID);
     if (!toast) {
@@ -472,14 +526,15 @@
     if (toast.parentElement !== toastHost) toastHost.append(toast);
     clearTimeout(toastTimer);
     clearTimeout(toastRemovalTimer);
-    toast.textContent = `已跳过广告，为你节省 ${savedSeconds} 秒`;
+    toast.textContent = message;
+    toast.classList.toggle("bili-ai-toast-warning", warning);
     toast.setAttribute("role", "status");
     toast.setAttribute("aria-live", "polite");
     toast.classList.remove("bili-ai-toast-hide");
     toastTimer = setTimeout(() => {
       toast.classList.add("bili-ai-toast-hide");
       toastRemovalTimer = setTimeout(() => toast.remove(), 250);
-    }, 3000);
+    }, warning ? 6000 : 3000);
   }
 
   function clamp(value, min, max) {
@@ -670,6 +725,7 @@
         <section id="bili-ai-transcription" class="bili-ai-transcription" aria-live="polite"><div class="bili-ai-transcription-heading"><b>语音转文本</b><span id="bili-ai-transcription-percent"></span></div><div class="bili-ai-progress-track"><i id="bili-ai-transcription-fill" class="bili-ai-progress-fill bili-ai-progress-active"></i></div><small id="bili-ai-transcription-meta"></small></section>
         <section id="bili-ai-local-prompt" class="bili-ai-local-prompt" aria-live="polite"><b>当前视频没有可用字幕</b><p>是否允许在本机使用语音识别？音频仅发送到本机服务；识别后的字幕仍会发送给你配置的 OpenRouter。</p><div><button id="bili-ai-local-confirm">仅本次识别</button><button id="bili-ai-local-cancel">取消</button></div></section>
         <div class="bili-ai-status"><span>模型</span><strong id="bili-ai-model" class="bili-ai-model"></strong></div>
+        <div id="bili-ai-region-notice" class="bili-ai-region-notice" role="status" aria-live="polite" hidden></div>
         <div class="bili-ai-toggles"><label class="bili-ai-toggle"><input id="bili-ai-auto" type="checkbox"> 自动跳过</label><label class="bili-ai-toggle"><input id="bili-ai-auto-approve-local" type="checkbox"> 自动批准识别</label></div>
         <div class="bili-ai-actions"><button id="bili-ai-retry">重新分析</button><button id="bili-ai-debug" aria-expanded="false" aria-controls="bili-ai-debug-view">调试信息</button></div>
         <div id="bili-ai-segments" class="bili-ai-segments"></div>
@@ -774,10 +830,11 @@
       return;
     }
     const transcriptCacheKey = localTranscriptCacheKey(identity);
-    const result = await send({ type: "TRANSCRIBE_AND_ANALYZE_LOCAL", requestId, identity, audioUrls, duration: video?.duration, bvid: identity.bvid || `aid-${identity.aid}`, cacheKey: transcriptCacheKey || identity.key, force: true, metadata: analysisMetadata(identity, "local") });
+    const result = await send({ type: "TRANSCRIBE_AND_ANALYZE_LOCAL", requestId, identity, audioUrls, duration: video?.duration, bvid: identity.bvid || `aid-${identity.aid}`, cacheKey: transcriptCacheKey || identity.key, force: true, metadata: analysisMetadata(identity, "local"), routingContext: { analysisRunId: runId, videoKey: key, localRequestId: requestId } });
     if (!isCurrentLocalRun()) return;
+    applyModelRouting(result);
     if (result.status !== "completed") {
-      state = { ...state, subtitle: "本机识别失败", analysis: result.error || "无法生成字幕", progress: 20, progressLabel: "流程未完成", progressState: "failed" };
+      state = { ...state, subtitle: result.modelRouting?.length ? "已获取（本机语音识别）" : "本机识别失败", analysis: result.error || "无法生成字幕", progress: result.modelRouting?.length ? 70 : 20, progressLabel: "流程未完成", progressState: "failed", debug: { ...state.debug, subtitleItems: result.subtitleItems || [], request: result.requestDebug || "", response: result.responseDebug || "", reasoning: result.reasoningDebug || "" } };
       render();
       if (localRunId === localTranscriptionRunId) {
         localRequestId = null;
@@ -830,8 +887,9 @@
       if (!isCurrentAnalysisRun(runId, key)) return;
       state = { ...state, model: model.model, subtitle: "已获取（本机语音识别缓存）", analysis: "分析中", progress: 70, progressLabel: "正在等待模型分析", progressState: "active", debug: { ...state.debug, subtitleItems: cachedTranscript.subtitleItems || [] } };
       render();
-      const result = await send({ type: "ANALYZE_SUBTITLE_RANGES", bvid: bvid || `aid-${identity.aid}`, cacheKey: `${transcriptCacheKey}:local`, subtitleItems: cachedTranscript.subtitleItems || [], duration: video?.duration || cachedTranscript.duration, force, metadata: analysisMetadata(identity, "local") });
+      const result = await send({ type: "ANALYZE_SUBTITLE_RANGES", bvid: bvid || `aid-${identity.aid}`, cacheKey: `${transcriptCacheKey}:local`, subtitleItems: cachedTranscript.subtitleItems || [], duration: video?.duration || cachedTranscript.duration, force, metadata: analysisMetadata(identity, "local"), routingContext: { analysisRunId: runId, videoKey: key } });
       if (!isCurrentAnalysisRun(runId, key)) return;
+      applyModelRouting(result);
       state = { ...state, analysis: result.status === "completed" ? `已完成（${result.segments.length} 段）` : result.status === "needs-settings" ? "请先在扩展设置中填写 API Key 和模型" : result.error || "分析失败", progress: result.status === "completed" ? 100 : 90, progressLabel: result.status === "completed" ? "分析完成" : "流程未完成", progressState: result.status === "completed" ? "completed" : "failed", segments: result.segments || [], debug: { ...state.debug, request: result.requestDebug || "", response: result.responseDebug || "", reasoning: result.reasoningDebug || "" }, uiMode: result.status === "needs-settings" ? "panel" : state.uiMode };
       render();
       return;
@@ -887,8 +945,9 @@
     }
     state = { ...state, subtitle: `已获取（${subtitles.subtitleName}）`, analysis: "分析中", progress: 70, progressLabel: "正在等待模型分析", progressState: "active", debug: { ...state.debug, subtitleItems: subtitles.subtitleItems || [] } };
     render();
-    const result = await send({ type: "ANALYZE_SUBTITLE_RANGES", bvid: bvid || `aid-${identity.aid}`, cacheKey: key, subtitleItems: subtitles.subtitleItems || [], duration: video?.duration, force, metadata: analysisMetadata(refreshedIdentity, "bilibili") });
+    const result = await send({ type: "ANALYZE_SUBTITLE_RANGES", bvid: bvid || `aid-${identity.aid}`, cacheKey: key, subtitleItems: subtitles.subtitleItems || [], duration: video?.duration, force, metadata: analysisMetadata(refreshedIdentity, "bilibili"), routingContext: { analysisRunId: runId, videoKey: key } });
     if (!isCurrentAnalysisRun(runId, key)) return;
+    applyModelRouting(result);
     state = { ...state, progress: 90, progressLabel: "正在解析识别结果", progressState: "active" };
     render();
     state = {

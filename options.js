@@ -1,4 +1,5 @@
 import { filterModels, formatModelPrices } from "./lib/model-catalog.js";
+import { DEFAULT_REGION_FALLBACK_MODEL, normalizeRegionSettings } from "./lib/region-routing.js";
 import { diffLines } from "./lib/text-diff.js";
 import { DEFAULT_RECOGNITION_RULES, normalizeRecognitionRules } from "./lib/recognition-rules.js";
 import { aggregateDailyStatistics, buildViewingActivity, dailyMetricBreakdown } from "./lib/statistics.js";
@@ -82,6 +83,8 @@ const MODEL_MARKET_PAGE_SIZE = 40;
 const form = document.querySelector("#settings");
 const keyInput = document.querySelector("#api-key");
 const modelInput = document.querySelector("#model");
+const regionFallbackModelInput = document.querySelector("#region-fallback-model");
+const regionDetectionFailureActionInput = document.querySelector("#region-detection-failure-action");
 const promptInput = document.querySelector("#prompt");
 const durationThresholdInput = document.querySelector("#duration-threshold");
 const headTailMinutesInput = document.querySelector("#head-tail-minutes");
@@ -1100,7 +1103,7 @@ function updateKeyHint(apiKey) {
 
 document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach((el) => tabler.Tooltip.getOrCreateInstance(el));
 
-[modelInput, promptInput, durationThresholdInput, headTailMinutesInput, chunkMinutesInput].forEach((input) => input.addEventListener("input", () => { clearFieldError(input); renderDurationRule(); }));
+[modelInput, regionFallbackModelInput, promptInput, durationThresholdInput, headTailMinutesInput, chunkMinutesInput].forEach((input) => input.addEventListener("input", () => { clearFieldError(input); renderDurationRule(); }));
 longVideoModeInputs.forEach((input) => input.addEventListener("change", renderDurationRule));
 skipMidInput.addEventListener("input", () => setSkipMidError());
 document.querySelector("#add-skip-mid").addEventListener("click", addSkippedUploaderMid);
@@ -1229,9 +1232,12 @@ deleteHistoryModalElement.addEventListener("hidden.bs.modal", () => { pendingHis
 try {
   const [local, sync] = await Promise.all([
     chrome.storage.local.get(["openRouterApiKey", MODEL_CANDIDATES_KEY]),
-    chrome.storage.sync.get(["model", "prompt", SKIPPED_UPLOADER_MIDS_KEY, HIDE_OVERLAY_IN_FULLSCREEN_KEY, "durationThresholdMinutes", "longVideoMode", "headTailMinutes", "chunkMinutes", "displayCurrency"])
+    chrome.storage.sync.get(["model", "prompt", "regionFallbackModel", "regionDetectionFailureAction", SKIPPED_UPLOADER_MIDS_KEY, HIDE_OVERLAY_IN_FULLSCREEN_KEY, "durationThresholdMinutes", "longVideoMode", "headTailMinutes", "chunkMinutes", "displayCurrency"])
   ]);
   modelInput.value = sync.model || "deepseek/deepseek-chat";
+  const regionSettings = normalizeRegionSettings(sync);
+  regionFallbackModelInput.value = regionSettings.regionFallbackModel;
+  regionDetectionFailureActionInput.value = regionSettings.regionDetectionFailureAction;
   const hasStoredCandidates = Object.prototype.hasOwnProperty.call(local, MODEL_CANDIDATES_KEY);
   modelCandidates = hasStoredCandidates ? normalizeModelCandidates(local[MODEL_CANDIDATES_KEY]) : [modelInput.value];
   renderModelCandidates();
@@ -1253,6 +1259,8 @@ try {
   updateKeyHint(local.openRouterApiKey);
 } catch (error) {
   modelInput.value = "deepseek/deepseek-chat";
+  regionFallbackModelInput.value = DEFAULT_REGION_FALLBACK_MODEL;
+  regionDetectionFailureActionInput.value = "continue";
   modelCandidates = [modelInput.value];
   renderModelCandidates();
   promptInput.value = DEFAULT_PROMPT;
@@ -1289,6 +1297,7 @@ form.addEventListener("submit", async (event) => {
     const writes = [chrome.storage.sync.set({
       model,
       prompt,
+      ...normalizeRegionSettings({ regionFallbackModel: regionFallbackModelInput.value, regionDetectionFailureAction: regionDetectionFailureActionInput.value }),
       [SKIPPED_UPLOADER_MIDS_KEY]: skippedUploaderMids,
       [HIDE_OVERLAY_IN_FULLSCREEN_KEY]: hideOverlayInFullscreenInput.checked,
       durationThresholdMinutes,
@@ -1298,6 +1307,7 @@ form.addEventListener("submit", async (event) => {
     })];
     if (apiKey) writes.push(chrome.storage.local.set({ openRouterApiKey: apiKey }));
     await Promise.all(writes);
+    regionFallbackModelInput.value = normalizeRegionSettings({ regionFallbackModel: regionFallbackModelInput.value }).regionFallbackModel;
     keyInput.value = "";
     if (apiKey) updateKeyHint(apiKey);
     setStatus("设置已保存。", "success");

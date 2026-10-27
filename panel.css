@@ -309,6 +309,23 @@
     white-space: nowrap
 }
 
+.bili-ai-region-notice {
+    margin: 8px 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: #eff6ff;
+    color: #1e40af;
+    font-size: 11px;
+    line-height: 1.6;
+    white-space: pre-line;
+    overflow-wrap: anywhere
+}
+
+.bili-ai-region-notice.bili-ai-region-warning {
+    background: #fff7ed;
+    color: #9a3412
+}
+
 .bili-ai-toggles {
     display: flex;
     flex-wrap: wrap;
@@ -532,6 +549,9 @@
     bottom: 24px;
     z-index: 2147483647;
     padding: 12px 16px;
+    max-width: min(480px, calc(100vw - 40px));
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
     border-radius: 9px;
     background: #16a34a;
     color: #fff;
@@ -540,6 +560,11 @@
     opacity: 1;
     transform: translateY(0);
     transition: opacity .25s ease, transform .25s ease
+}
+
+#bili-ai-ad-skip-toast.bili-ai-toast-warning {
+    background: #b45309;
+    box-shadow: 0 8px 22px #92400e44
 }
 
 #bili-ai-ad-skip-toast.bili-ai-toast-hide {

@@ -15,6 +15,10 @@ Manifest V3 Chrome 扩展：从 B 站视频已有字幕中识别广告/推广时
 
 没有字幕的视频会询问是否使用本机语音识别。确认后，扩展把当前播放器的短期音频地址交给本机服务；音频由 FFmpeg 和 faster-whisper 在本机处理，识别文字随后仍会发送到你配置的 OpenRouter。
 
+每次实际请求 AI 模型前，扩展会访问 `https://openrouter.ai/cdn-cgi/trace` 检测网络出口地区。若 `loc` 为 CN/HK，且所选模型为 OpenAI、Claude 或 Gemini，按内置地区限制规则改用回退模型，默认 `deepseek/deepseek-v4.1-flash-1017`。可在“连接设置”修改回退模型；主模型设置保持不变。长视频每个分片均重新检测，命中分析结果缓存时不重新检测，界面会标注缓存中的历史地区信息。扩展不保存 trace 原文或 IP。
+
+地区检测超时（5 秒）、请求失败或没有有效 `loc` 时，默认继续使用所选模型；也可在设置中选择“使用回退模型”或“停止本次分析”。视频面板显示实际使用的模型、回退或检测失败原因；如果所选模型与回退模型在已知地区均受限，会停止并提示修改设置。
+
 ## 本机语音识别
 
 需要 Python 3.10+ 和 FFmpeg（启动脚本可通过 Python 依赖提供）。`StartAudioRecognition.bat` 默认使用 CUDA/FP16，需要支持 CUDA 的 NVIDIA 驱动；首次使用 faster-whisper 可能需要下载模型。

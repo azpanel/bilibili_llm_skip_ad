@@ -3,6 +3,7 @@ import { extractJson, normalizeSegments } from "./lib/segments.js";
 import { normalizeRecognitionRules, planRecognitionRanges, recognitionRuleFingerprint, subtitleItemsForRanges } from "./lib/recognition-rules.js";
 
 import { normalizeOpenRouterCatalog } from "./lib/model-catalog.js";
+import { detectRegion, resolveModelRouting, summarizeModelRouting } from "./lib/region-routing.js";
 import { ANALYSIS_HISTORY_KEY, normalizeHistoryRecord, upsertHistory } from "./lib/history.js";
 
 const DEFAULT_PROMPT = `你是视频跳过片段识别助手。你的唯一任务是：根据视频标题、简介和带时间戳字幕，找出“与视频主线无关、观众跳过后不影响理解视频主要内容”的商业植入/赞助推广片段。
@@ -358,7 +359,7 @@ async function transcribeLocally({ requestId, identity, audioUrls, duration }, t
   throw new Error("本机语音识别任务超过 15 分钟仍未完成，请查看服务日志。");
 }
 
-async function transcribeAndAnalyzeLocally({ requestId, identity, audioUrls, duration, bvid, cacheKey, force, metadata = {} }, tabId) {
+async function transcribeAndAnalyzeLocally({ requestId, identity, audioUrls, duration, bvid, cacheKey, force, metadata = {}, routingContext }, tabId) {
   const sync = await chrome.storage.sync.get(["durationThresholdMinutes", "longVideoMode", "headTailMinutes", "chunkMinutes"]);
   const rules = normalizeRecognitionRules(sync);
   const plan = planRecognitionRanges(duration, rules);
@@ -386,6 +387,7 @@ async function transcribeAndAnalyzeLocally({ requestId, identity, audioUrls, dur
   if (!created.ok) throw new Error(`提交本机识别任务失败（${created.status}）。`);
   const { jobId } = await created.json();
   const deadline = Date.now() + LOCAL_TOTAL_TIMEOUT;
+  const analysisResults = [];
   let processedRanges = 0;
   const collectedItems = [];
   const collectedItemKeys = new Set();
@@ -409,12 +411,13 @@ async function transcribeAndAnalyzeLocally({ requestId, identity, audioUrls, dur
       });
       processedRanges += 1;
       if (plan.mode === "chunks") {
-        if (tabId != null) chrome.tabs.sendMessage(tabId, { type: "ANALYSIS_RANGE_PROGRESS", index: processedRanges, total: ranges.length, mode: plan.mode }).catch(() => {});
+        if (tabId != null) chrome.tabs.sendMessage(tabId, { type: "ANALYSIS_RANGE_PROGRESS", ...routingContext, index: processedRanges, total: ranges.length, mode: plan.mode }).catch(() => {});
         const timeline = toTimelineText(items);
         if (!timeline) continue;
-        const result = await analyze({ bvid, cacheKey: `${cacheKey}:local:rules:${fingerprint}:chunks:${processedRanges - 1}`, timeline, duration, force, metadata });
+        const result = await analyze({ bvid, cacheKey: `${cacheKey}:local:rules:${fingerprint}:chunks:${processedRanges - 1}`, timeline, duration, force, metadata, routingContext }, tabId);
+        analysisResults.push(result);
         if (result.status !== "completed" || result.segments.length) {
-          return { ...result, subtitleItems: collectedItems, timeline: toTimelineText(collectedItems), checkedRanges: processedRanges, rangeTotal: ranges.length, mode: plan.mode };
+          return { ...result, ...summarizeModelRouting(analysisResults), subtitleItems: collectedItems, timeline: toTimelineText(collectedItems), checkedRanges: processedRanges, rangeTotal: ranges.length, mode: plan.mode };
         }
       }
     }
@@ -424,10 +427,10 @@ async function transcribeAndAnalyzeLocally({ requestId, identity, audioUrls, dur
       continue;
     }
     if (job.status === "completed") {
-      if (plan.mode === "chunks") return { status: "completed", segments: [], subtitleItems: collectedItems, timeline: toTimelineText(collectedItems), checkedRanges: processedRanges, rangeTotal: ranges.length, mode: plan.mode };
+      if (plan.mode === "chunks") return { status: "completed", ...summarizeModelRouting(analysisResults), segments: [], subtitleItems: collectedItems, timeline: toTimelineText(collectedItems), checkedRanges: processedRanges, rangeTotal: ranges.length, mode: plan.mode };
       const timeline = toTimelineText(collectedItems);
       if (!timeline) return { status: "completed", segments: [], subtitleItems: [], timeline: "", checkedRanges: processedRanges, rangeTotal: ranges.length, mode: plan.mode };
-      const result = await analyze({ bvid, cacheKey: `${cacheKey}:local:rules:${fingerprint}:${plan.mode}:0`, timeline, duration, force, metadata });
+      const result = await analyze({ bvid, cacheKey: `${cacheKey}:local:rules:${fingerprint}:${plan.mode}:0`, timeline, duration, force, metadata, routingContext }, tabId);
       return { ...result, subtitleItems: collectedItems, timeline: toTimelineText(collectedItems), checkedRanges: processedRanges, rangeTotal: ranges.length, mode: plan.mode };
     }
       if (job.status === "failed" || job.status === "cancelled") throw new Error(job.error || job.message || "本机语音识别失败。");
@@ -517,19 +520,37 @@ async function fetchSubtitles(request) {
   return { status: "no-subtitles", debug: `发现 ${subtitles.length} 个字幕候选，但均不可用：${downloadError}` };
 }
 
-async function analyze({ bvid, cacheKey = bvid, timeline, duration, force, metadata = {} }) {
+function reportModelRouting(tabId, routingContext, routing) {
+  if (tabId == null || !routingContext) return;
+  chrome.tabs.sendMessage(tabId, { type: "MODEL_ROUTING_UPDATE", ...routingContext, routing }).catch(() => {});
+}
+
+async function analyze({ bvid, cacheKey = bvid, timeline, duration, force, metadata = {}, routingContext }, tabId) {
   const cached = await chrome.storage.session.get(`analysis:${cacheKey}`);
   if (!force && cached[`analysis:${cacheKey}`]) {
     const result = cached[`analysis:${cacheKey}`];
     if (result.status === "completed" && Array.isArray(result.segments)) await saveAnalysisHistory({ ...metadata, model: result.model || metadata.model }, result.segments, result.usage);
-    return { ...result, cached: true };
+    const modelRouting = (result.modelRouting || []).map((routing) => ({ ...routing, cached: true }));
+    modelRouting.forEach((routing) => reportModelRouting(tabId, routingContext, routing));
+    return { ...result, modelRouting, cached: true };
   }
 
-  const [local, sync] = await Promise.all([chrome.storage.local.get("openRouterApiKey"), chrome.storage.sync.get(["model", "prompt"])]);
+  const [local, sync] = await Promise.all([chrome.storage.local.get("openRouterApiKey"), chrome.storage.sync.get(["model", "prompt", "regionFallbackModel", "regionDetectionFailureAction"])]);
   if (!local.openRouterApiKey || !sync.model) return { status: "needs-settings" };
 
+  const routing = resolveModelRouting(sync.model, sync, await detectRegion());
+  const modelRouting = [routing];
+  reportModelRouting(tabId, routingContext, routing);
+  if (!routing.effectiveModel) {
+    return {
+      status: "failed", model: null, modelRouting,
+      error: routing.reason === "fallback-restricted"
+        ? `检测到 ${routing.loc}，所选模型和回退模型均受地区限制，请在设置中修改回退模型。`
+        : `${routing.detectionError}已按设置停止本次分析。`
+    };
+  }
   const requestBody = {
-    model: sync.model,
+    model: routing.effectiveModel,
     temperature: 0,
     messages: [
       { role: "system", content: `${sync.prompt || DEFAULT_PROMPT}\n\n【时间戳强制约束】start、end 必须复制为字幕所用的冒号时间戳字符串（如 "14:11"），严禁把 14:11 写成数字 14.11。` },
@@ -558,12 +579,12 @@ async function analyze({ bvid, cacheKey = bvid, timeline, duration, force, metad
     const responseDebug = typeof content === "string" ? content.trim() : responseText.trim();
     const segments = normalizeSegments(extractJson(content), duration);
     const usage = normalizeUsage(payload?.usage);
-    const result = { status: "completed", segments, usage, model: sync.model, requestDebug, responseDebug, reasoningDebug };
+    const result = { status: "completed", segments, usage, model: routing.effectiveModel, modelRouting, requestDebug, responseDebug, reasoningDebug };
     await chrome.storage.session.set({ [`analysis:${cacheKey}`]: result });
-    await saveAnalysisHistory({ ...metadata, model: sync.model }, segments, usage);
+    await saveAnalysisHistory({ ...metadata, model: routing.effectiveModel }, segments, usage);
     return result;
   } catch (error) {
-    return { status: "failed", error: error.message || "AI 分析失败。", requestDebug, responseDebug: responseText };
+    return { status: "failed", model: routing.effectiveModel, modelRouting, error: error.message || "AI 分析失败。", requestDebug, responseDebug: responseText };
   }
 }
 
@@ -571,7 +592,7 @@ function combineDebug(results, field) {
   return results.map((result, index) => result?.[field] ? `--- 第 ${index + 1} 次请求 ---\n${result[field]}` : "").filter(Boolean).join("\n\n");
 }
 
-async function analyzeSubtitleRanges({ bvid, cacheKey = bvid, subtitleItems, duration, force, metadata = {} }, tabId) {
+async function analyzeSubtitleRanges({ bvid, cacheKey = bvid, subtitleItems, duration, force, metadata = {}, routingContext }, tabId) {
   const sync = await chrome.storage.sync.get(["durationThresholdMinutes", "longVideoMode", "headTailMinutes", "chunkMinutes"]);
   const rules = normalizeRecognitionRules(sync);
   const plan = planRecognitionRanges(duration, rules);
@@ -582,16 +603,17 @@ async function analyzeSubtitleRanges({ bvid, cacheKey = bvid, subtitleItems, dur
     const items = subtitleItemsForRanges(subtitleItems, groups[index]);
     const timeline = toTimelineText(items);
     if (!timeline) continue;
-    if (tabId != null) chrome.tabs.sendMessage(tabId, { type: "ANALYSIS_RANGE_PROGRESS", index: index + 1, total: groups.length, mode: plan.mode }).catch(() => {});
-    const result = await analyze({ bvid, cacheKey: `${cacheKey}:rules:${fingerprint}:${plan.mode}:${index}`, timeline, duration, force, metadata });
+    if (tabId != null) chrome.tabs.sendMessage(tabId, { type: "ANALYSIS_RANGE_PROGRESS", ...routingContext, index: index + 1, total: groups.length, mode: plan.mode }).catch(() => {});
+    const result = await analyze({ bvid, cacheKey: `${cacheKey}:rules:${fingerprint}:${plan.mode}:${index}`, timeline, duration, force, metadata, routingContext }, tabId);
     results.push(result);
-    if (result.status !== "completed") return { ...result, mode: plan.mode, rangeIndex: index + 1, rangeTotal: groups.length };
+    if (result.status !== "completed") return { ...result, ...summarizeModelRouting(results), mode: plan.mode, rangeIndex: index + 1, rangeTotal: groups.length };
     if (result.segments.length) break;
   }
   const segments = results.flatMap((result) => result.segments || []);
   return {
     status: "completed",
     segments: normalizeSegments({ segments }, duration),
+    ...summarizeModelRouting(results),
     mode: plan.mode,
     checkedRanges: results.length,
     rangeTotal: groups.length,
@@ -653,7 +675,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message.type === "ANALYZE") {
-    analyze(message).then(sendResponse);
+    analyze(message, _sender.tab?.id).then(sendResponse);
     return true;
   }
 });
