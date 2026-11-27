@@ -131,6 +131,11 @@ const hint = document.querySelector("#key-hint");
 const status = document.querySelector("#status");
 const saveButton = document.querySelector("#save-settings");
 const tabs = [...document.querySelectorAll('[data-bs-toggle="tab"]')];
+let activeSettingsTab = "connection";
+tabs.forEach((tab) => tab.addEventListener("shown.bs.tab", () => {
+  activeSettingsTab = tab.dataset.tab;
+  document.querySelector("#settings-footer").classList.toggle("d-none", activeSettingsTab === "transfer");
+}));
 let skippedUploaderMids = [];
 let editingSkipMid = null;
 let uploaderProfiles = new Map();
@@ -1293,6 +1298,19 @@ const importNotice = document.querySelector("#import-config-notice");
 let pendingConfig = null;
 let importingConfig = false;
 
+function setTransferStatus(area, message = "", state = "") {
+  const result = document.querySelector(`#${area}-config-result`);
+  result.textContent = message;
+  result.className = message ? `alert mb-0 ${state === "success" ? "alert-success" : state === "error" ? "alert-danger" : "alert-info"}` : "alert d-none mb-0";
+}
+
+const exportKeyOption = document.querySelector("#export-api-key");
+function updateExportKeyWarning() {
+  document.querySelector("#export-key-warning").classList.toggle("d-none", !exportKeyOption.checked);
+}
+exportKeyOption.addEventListener("change", updateExportKeyWarning);
+updateExportKeyWarning();
+
 function setImportNotice(message = "") {
   importNotice.textContent = message;
   importNotice.className = message ? "alert alert-danger" : "alert d-none";
@@ -1301,6 +1319,7 @@ function setImportNotice(message = "") {
 document.querySelector("#export-config").addEventListener("click", async () => {
   if (saveButton.disabled) return;
   setSaveState(true);
+  setTransferStatus("export", "正在生成备份…");
   let url;
   try {
     const [sync, local, history] = await Promise.all([
@@ -1320,9 +1339,9 @@ document.querySelector("#export-config").addEventListener("click", async () => {
     link.download = `bilibili-ai-ad-skip-config-${new Date().toISOString().slice(0, 10)}.json`;
     document.body.append(link);
     try { link.click(); } finally { link.remove(); }
-    setStatus("配置文件已生成并交给浏览器下载。", "success");
+    setTransferStatus("export", "备份已生成，已交给浏览器下载。", "success");
   } catch (error) {
-    setStatus(`导出失败：${getStorageErrorMessage(error)}`, "error");
+    setTransferStatus("export", `导出失败：${getStorageErrorMessage(error)}`, "error");
   } finally {
     if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
     setSaveState(false);
@@ -1340,6 +1359,7 @@ importFileInput.addEventListener("change", async () => {
   if (!file || saveButton.disabled) return;
   pendingConfig = null;
   setSaveState(true);
+  setTransferStatus("import", "正在检查备份文件…");
   try {
     const config = parseConfig(await file.text());
     const summary = document.querySelector("#import-config-summary");
@@ -1366,10 +1386,11 @@ importFileInput.addEventListener("change", async () => {
     }
     summary.append(historyLabel, historyDetail);
     pendingConfig = config;
+    setTransferStatus("import");
     setImportNotice();
     importConfigModal.show();
   } catch (error) {
-    setStatus(`导入失败：${getStorageErrorMessage(error)}`, "error");
+    setTransferStatus("import", `导入失败：${getStorageErrorMessage(error)}`, "error");
   } finally {
     importFileInput.value = "";
     setSaveState(false);
@@ -1388,6 +1409,7 @@ confirmImportButton.addEventListener("click", async () => {
   setSaveState(true);
   setImportNotice();
   let succeeded = false;
+  setTransferStatus("import", "正在恢复备份…");
   try {
     const updates = configStorageUpdates(pendingConfig);
     // Wait for both stores to settle before allowing another operation.
@@ -1405,7 +1427,7 @@ confirmImportButton.addEventListener("click", async () => {
     }
     keyInput.value = "";
     if (await loadSettings()) {
-      setStatus(`配置已导入并保存。${historySummary}`, "success");
+      setTransferStatus("import", `配置已导入并保存。${historySummary}`, "success");
       if (statisticsCharts.size) {
         ensureExchangeRate(displayCurrency).then(renderStatistics).catch((error) => {
           statisticsNotice.textContent = error.message || "无法获取汇率，请重新打开统计页。";
@@ -1413,13 +1435,13 @@ confirmImportButton.addEventListener("click", async () => {
         });
       }
     } else {
-      setStatus("配置已保存，但页面刷新失败，请重新打开设置页。", "error");
+      setTransferStatus("import", "配置已保存，但页面刷新失败，请重新打开设置页。", "error");
     }
     succeeded = true;
   } catch (error) {
     const message = `导入保存失败，部分配置可能已保存，请检查设置后重试：${getStorageErrorMessage(error)}`;
     setImportNotice(message);
-    setStatus(message, "error");
+    setTransferStatus("import", message, "error");
   } finally {
     importingConfig = false;
     confirmImportButton.disabled = false;
@@ -1431,6 +1453,7 @@ confirmImportButton.addEventListener("click", async () => {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (activeSettingsTab === "transfer") return;
   if (saveButton.disabled) return;
   const model = modelInput.value.trim();
   const prompt = promptInput.value.trim();

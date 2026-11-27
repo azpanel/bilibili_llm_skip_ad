@@ -258,25 +258,38 @@
                 <div class="mb-4">
                   <h2 class="mb-1">导入导出</h2>
                   <p class="text-secondary">备份配置与识别数据，或从 JSON 文件恢复。</p>
+                  <div class="transfer-scope" aria-label="备份内容"><span>配置</span><span>跳过用户</span><span>识别历史</span><span>每日统计</span></div>
                 </div>
-                <section class="mb-4" aria-labelledby="export-config-title">
-                  <h3 id="export-config-title">导出备份</h3>
-                  <p class="text-secondary">统一备份已保存的配置、跳过用户、全部本地识别历史和每日统计，不受页面筛选影响。未保存的修改及缓存不会导出。</p>
-                  <label class="form-check mb-2"><input id="export-api-key" type="checkbox" class="form-check-input" aria-describedby="export-key-warning"><span class="form-check-label">导出时包含 API Key（明文）</span></label>
-                  <p id="export-key-warning" class="form-hint">默认不包含密钥。勾选后密钥将以明文保存在文件中，请妥善保管，避免公开分享。</p>
-                  <button id="export-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-download me-1" aria-hidden="true"></i>导出配置</button>
-                </section>
-                <section aria-labelledby="import-config-section-title">
-                  <h3 id="import-config-section-title">导入备份</h3>
-                  <p class="text-secondary">选择备份文件，预览确认后立即保存。历史按视频合并并保留较新记录，最多保留最新 500 条，统计重新计算；空历史不会清空本地记录。</p>
-                  <button id="import-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-upload me-1" aria-hidden="true"></i>导入配置</button>
-                  <input id="import-config-file" type="file" accept=".json,application/json" hidden>
-                </section>
+                <div class="transfer-grid">
+                  <section class="transfer-card" aria-labelledby="export-config-title">
+                    <div class="transfer-card-heading"><i class="ti ti-download" aria-hidden="true"></i><h3 id="export-config-title">导出备份</h3></div>
+                    <p class="text-secondary">下载一份完整备份，用于保存或迁移数据。</p>
+                    <p class="transfer-note">仅导出已保存的数据，不受页面筛选影响。未保存的修改及缓存不会导出。</p>
+                    <label class="form-check mb-2"><input id="export-api-key" type="checkbox" class="form-check-input" aria-describedby="export-key-help export-key-warning"><span class="form-check-label">包含 API Key</span></label>
+                    <p id="export-key-help" class="form-hint">默认不包含密钥，新设备可单独填写。</p>
+                    <p id="export-key-warning" class="alert alert-warning d-none" role="status">密钥将以明文保存在备份中，请妥善保管，避免公开分享。</p>
+                    <div class="transfer-card-actions">
+                      <button id="export-config" type="button" class="btn btn-primary"><i class="ti ti-download me-1" aria-hidden="true"></i>下载 JSON 备份</button>
+                    </div>
+                    <div id="export-config-result" class="alert d-none mb-0" role="status" aria-live="polite" aria-atomic="true"></div>
+                  </section>
+                  <section class="transfer-card" aria-labelledby="import-config-section-title">
+                    <div class="transfer-card-heading"><i class="ti ti-upload" aria-hidden="true"></i><h3 id="import-config-section-title">导入备份</h3></div>
+                    <p class="text-secondary">选择 JSON 备份，检查内容后恢复数据。</p>
+                    <ol class="transfer-steps" aria-label="恢复步骤"><li>选择文件</li><li>预览确认</li><li>恢复完成</li></ol>
+                    <p class="transfer-note">确认后自动保存。历史按视频保留较新记录，最多 500 条；空历史保留本地记录，统计重新计算。</p>
+                    <div class="transfer-card-actions">
+                      <button id="import-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-upload me-1" aria-hidden="true"></i>选择备份文件</button>
+                      <input id="import-config-file" type="file" accept=".json,application/json" hidden>
+                    </div>
+                    <div id="import-config-result" class="alert d-none mb-0" role="status" aria-live="polite" aria-atomic="true"></div>
+                  </section>
+                </div>
               </div>
             </div>
           </div>
 
-          <div class="card-footer">
+          <div id="settings-footer" class="card-footer">
             <div class="d-flex flex-wrap align-items-center gap-2">
               <button id="save-settings" type="submit" class="btn btn-primary">
                 <i class="ti ti-device-floppy me-1" aria-hidden="true"></i>保存设置
