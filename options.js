@@ -3,6 +3,7 @@ import { DEFAULT_REGION_FALLBACK_MODEL, normalizeRegionSettings } from "./lib/re
 import { diffLines } from "./lib/text-diff.js";
 import { DEFAULT_RECOGNITION_RULES, normalizeRecognitionRules } from "./lib/recognition-rules.js";
 import { aggregateDailyStatistics, buildViewingActivity, dailyMetricBreakdown } from "./lib/statistics.js";
+import { SYNC_CONFIG_KEYS, createConfig, parseConfig, configStorageUpdates, configFieldLabel } from "./lib/config-transfer.js";
 
 const DEFAULT_PROMPT = `你是视频跳过片段识别助手。你的唯一任务是：根据视频标题、简介和带时间戳字幕，找出“与视频主线无关、观众跳过后不影响理解视频主要内容”的商业植入/赞助推广片段。
 
@@ -1056,6 +1057,9 @@ async function removeSkippedUploaderMid(mid) {
 }
 
 function setSaveState(saving) {
+  form.inert = saving;
+  document.querySelector("#export-config").disabled = saving;
+  document.querySelector("#import-config").disabled = saving;
   saveButton.disabled = saving;
   saveButton.classList.toggle("btn-loading", saving);
   saveButton.setAttribute("aria-label", saving ? "正在保存…" : "保存设置");
@@ -1229,53 +1233,182 @@ confirmDeleteHistoryButton.addEventListener("click", async () => {
 });
 deleteHistoryModalElement.addEventListener("hidden.bs.modal", () => { pendingHistoryDelete = null; });
 
-try {
-  const [local, sync] = await Promise.all([
-    chrome.storage.local.get(["openRouterApiKey", MODEL_CANDIDATES_KEY]),
-    chrome.storage.sync.get(["model", "prompt", "regionFallbackModel", "regionDetectionFailureAction", SKIPPED_UPLOADER_MIDS_KEY, HIDE_OVERLAY_IN_FULLSCREEN_KEY, "durationThresholdMinutes", "longVideoMode", "headTailMinutes", "chunkMinutes", "displayCurrency"])
-  ]);
-  modelInput.value = sync.model || "deepseek/deepseek-chat";
-  const regionSettings = normalizeRegionSettings(sync);
-  regionFallbackModelInput.value = regionSettings.regionFallbackModel;
-  regionDetectionFailureActionInput.value = regionSettings.regionDetectionFailureAction;
-  const hasStoredCandidates = Object.prototype.hasOwnProperty.call(local, MODEL_CANDIDATES_KEY);
-  modelCandidates = hasStoredCandidates ? normalizeModelCandidates(local[MODEL_CANDIDATES_KEY]) : [modelInput.value];
-  renderModelCandidates();
-  if (!hasStoredCandidates) chrome.storage.local.set({ [MODEL_CANDIDATES_KEY]: modelCandidates }).catch(() => {});
-  promptInput.value = sync.prompt || DEFAULT_PROMPT;
-  const recognitionRules = normalizeRecognitionRules(sync);
-  durationThresholdInput.value = recognitionRules.durationThresholdMinutes;
-  headTailMinutesInput.value = recognitionRules.headTailMinutes;
-  chunkMinutesInput.value = recognitionRules.chunkMinutes;
-  const modeInput = longVideoModeInputs.find((input) => input.value === recognitionRules.longVideoMode);
-  if (modeInput) modeInput.checked = true;
-  renderDurationRule();
-  displayCurrency = /^[A-Z]{3}$/.test(sync.displayCurrency || "") ? sync.displayCurrency : "USD";
-  document.querySelector("#statistics-currency-code").textContent = displayCurrency;
-  hideOverlayInFullscreenInput.checked = sync[HIDE_OVERLAY_IN_FULLSCREEN_KEY] === true;
-  skippedUploaderMids = normalizeSkippedUploaderMids(sync[SKIPPED_UPLOADER_MIDS_KEY]);
-  renderSkippedUploaderMids();
-  loadUploaderProfiles(skippedUploaderMids);
-  updateKeyHint(local.openRouterApiKey);
-} catch (error) {
-  modelInput.value = "deepseek/deepseek-chat";
-  regionFallbackModelInput.value = DEFAULT_REGION_FALLBACK_MODEL;
-  regionDetectionFailureActionInput.value = "continue";
-  modelCandidates = [modelInput.value];
-  renderModelCandidates();
-  promptInput.value = DEFAULT_PROMPT;
-  durationThresholdInput.value = DEFAULT_RECOGNITION_RULES.durationThresholdMinutes;
-  headTailMinutesInput.value = DEFAULT_RECOGNITION_RULES.headTailMinutes;
-  chunkMinutesInput.value = DEFAULT_RECOGNITION_RULES.chunkMinutes;
-  longVideoModeInputs.find((input) => input.value === DEFAULT_RECOGNITION_RULES.longVideoMode).checked = true;
-  renderDurationRule();
-  renderSkippedUploaderMids();
-  updateKeyHint();
-  setStatus(`无法读取已保存的设置：${getStorageErrorMessage(error)}`, "error");
+async function loadSettings() {
+  try {
+    const [local, sync] = await Promise.all([
+      chrome.storage.local.get(["openRouterApiKey", MODEL_CANDIDATES_KEY]),
+      chrome.storage.sync.get(["model", "prompt", "regionFallbackModel", "regionDetectionFailureAction", SKIPPED_UPLOADER_MIDS_KEY, HIDE_OVERLAY_IN_FULLSCREEN_KEY, "durationThresholdMinutes", "longVideoMode", "headTailMinutes", "chunkMinutes", "displayCurrency"])
+    ]);
+    modelInput.value = sync.model || "deepseek/deepseek-chat";
+    const regionSettings = normalizeRegionSettings(sync);
+    regionFallbackModelInput.value = regionSettings.regionFallbackModel;
+    regionDetectionFailureActionInput.value = regionSettings.regionDetectionFailureAction;
+    const hasStoredCandidates = Object.prototype.hasOwnProperty.call(local, MODEL_CANDIDATES_KEY);
+    modelCandidates = hasStoredCandidates ? normalizeModelCandidates(local[MODEL_CANDIDATES_KEY]) : [modelInput.value];
+    renderModelCandidates();
+    if (!hasStoredCandidates) chrome.storage.local.set({ [MODEL_CANDIDATES_KEY]: modelCandidates }).catch(() => {});
+    promptInput.value = sync.prompt || DEFAULT_PROMPT;
+    const recognitionRules = normalizeRecognitionRules(sync);
+    durationThresholdInput.value = recognitionRules.durationThresholdMinutes;
+    headTailMinutesInput.value = recognitionRules.headTailMinutes;
+    chunkMinutesInput.value = recognitionRules.chunkMinutes;
+    const modeInput = longVideoModeInputs.find((input) => input.value === recognitionRules.longVideoMode);
+    if (modeInput) modeInput.checked = true;
+    renderDurationRule();
+    displayCurrency = /^[A-Z]{3}$/.test(sync.displayCurrency || "") ? sync.displayCurrency : "USD";
+    document.querySelector("#statistics-currency-code").textContent = displayCurrency;
+    hideOverlayInFullscreenInput.checked = sync[HIDE_OVERLAY_IN_FULLSCREEN_KEY] === true;
+    skippedUploaderMids = normalizeSkippedUploaderMids(sync[SKIPPED_UPLOADER_MIDS_KEY]);
+    renderSkippedUploaderMids();
+    loadUploaderProfiles(skippedUploaderMids);
+    updateKeyHint(local.openRouterApiKey);
+  } catch (error) {
+    modelInput.value = "deepseek/deepseek-chat";
+    regionFallbackModelInput.value = DEFAULT_REGION_FALLBACK_MODEL;
+    regionDetectionFailureActionInput.value = "continue";
+    modelCandidates = [modelInput.value];
+    renderModelCandidates();
+    promptInput.value = DEFAULT_PROMPT;
+    durationThresholdInput.value = DEFAULT_RECOGNITION_RULES.durationThresholdMinutes;
+    headTailMinutesInput.value = DEFAULT_RECOGNITION_RULES.headTailMinutes;
+    chunkMinutesInput.value = DEFAULT_RECOGNITION_RULES.chunkMinutes;
+    longVideoModeInputs.find((input) => input.value === DEFAULT_RECOGNITION_RULES.longVideoMode).checked = true;
+    renderDurationRule();
+    renderSkippedUploaderMids();
+    updateKeyHint();
+    setStatus(`无法读取已保存的设置：${getStorageErrorMessage(error)}`, "error");
+    return false;
+  }
+  return true;
 }
+
+await loadSettings();
+
+const importConfigModalElement = document.querySelector("#import-config-modal");
+const importConfigModal = tabler.Modal.getOrCreateInstance(importConfigModalElement);
+const importFileInput = document.querySelector("#import-config-file");
+const confirmImportButton = document.querySelector("#confirm-import-config");
+const importNotice = document.querySelector("#import-config-notice");
+let pendingConfig = null;
+let importingConfig = false;
+
+function setImportNotice(message = "") {
+  importNotice.textContent = message;
+  importNotice.className = message ? "alert alert-danger" : "alert d-none";
+}
+
+document.querySelector("#export-config").addEventListener("click", async () => {
+  if (saveButton.disabled) return;
+  setSaveState(true);
+  let url;
+  try {
+    const [sync, local] = await Promise.all([
+      chrome.storage.sync.get(SYNC_CONFIG_KEYS),
+      chrome.storage.local.get(["openRouterApiKey", MODEL_CANDIDATES_KEY])
+    ]);
+    const config = createConfig(sync, local, {
+      model: "deepseek/deepseek-chat", prompt: DEFAULT_PROMPT,
+      ...normalizeRegionSettings({}), ...DEFAULT_RECOGNITION_RULES,
+      skippedUploaderMids: [], hideOverlayInFullscreen: false, displayCurrency: "USD"
+    }, document.querySelector("#export-api-key").checked);
+    url = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `bilibili-ai-ad-skip-config-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.append(link);
+    try { link.click(); } finally { link.remove(); }
+    setStatus("配置文件已生成并交给浏览器下载。", "success");
+  } catch (error) {
+    setStatus(`导出失败：${getStorageErrorMessage(error)}`, "error");
+  } finally {
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setSaveState(false);
+  }
+});
+
+document.querySelector("#import-config").addEventListener("click", () => {
+  if (saveButton.disabled) return;
+  importFileInput.value = "";
+  importFileInput.click();
+});
+
+importFileInput.addEventListener("change", async () => {
+  const file = importFileInput.files?.[0];
+  if (!file || saveButton.disabled) return;
+  pendingConfig = null;
+  setSaveState(true);
+  try {
+    const config = parseConfig(await file.text());
+    const summary = document.querySelector("#import-config-summary");
+    summary.replaceChildren();
+    for (const [key, value] of [...Object.entries(config.settings), ["apiKey", config.apiKey ? "包含，将覆盖当前密钥" : "未包含有效密钥，保留当前密钥"]]) {
+      const label = document.createElement("dt");
+      label.textContent = key === "apiKey" ? "API Key" : configFieldLabel(key);
+      const detail = document.createElement("dd");
+      detail.textContent = key === "prompt" ? `${value.length} 字符：${value.slice(0, 160)}${value.length > 160 ? "…" : ""}`
+        : Array.isArray(value) ? `${value.length} 项${key === "modelCandidates" ? `：${value.join("、")}` : ""}`
+        : typeof value === "boolean" ? (value ? "开启" : "关闭") : String(value);
+      summary.append(label, detail);
+    }
+    pendingConfig = config;
+    setImportNotice();
+    importConfigModal.show();
+  } catch (error) {
+    setStatus(`导入失败：${getStorageErrorMessage(error)}`, "error");
+  } finally {
+    importFileInput.value = "";
+    setSaveState(false);
+  }
+});
+
+importConfigModalElement.addEventListener("hide.bs.modal", (event) => {
+  if (importingConfig) event.preventDefault();
+});
+importConfigModalElement.addEventListener("hidden.bs.modal", () => { pendingConfig = null; setImportNotice(); });
+confirmImportButton.addEventListener("click", async () => {
+  if (!pendingConfig || importingConfig || saveButton.disabled) return;
+  importingConfig = true;
+  confirmImportButton.disabled = true;
+  document.querySelector("#cancel-import-config").disabled = true;
+  setSaveState(true);
+  setImportNotice();
+  let succeeded = false;
+  try {
+    const updates = configStorageUpdates(pendingConfig);
+    // Wait for both stores to settle before allowing another operation.
+    const areas = ["sync", "local"].filter((area) => Object.keys(updates[area]).length);
+    const results = await Promise.allSettled(areas.map((area) => chrome.storage[area].set(updates[area])));
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    keyInput.value = "";
+    if (await loadSettings()) {
+      setStatus("配置已导入并保存。", "success");
+      if (statisticsCharts.size) {
+        ensureExchangeRate(displayCurrency).then(renderStatistics).catch((error) => {
+          statisticsNotice.textContent = error.message || "无法获取汇率，请重新打开统计页。";
+          statisticsNotice.className = "alert alert-danger";
+        });
+      }
+    } else {
+      setStatus("配置已保存，但页面刷新失败，请重新打开设置页。", "error");
+    }
+    succeeded = true;
+  } catch (error) {
+    const message = `导入保存失败，部分配置可能已保存，请检查设置后重试：${getStorageErrorMessage(error)}`;
+    setImportNotice(message);
+    setStatus(message, "error");
+  } finally {
+    importingConfig = false;
+    confirmImportButton.disabled = false;
+    document.querySelector("#cancel-import-config").disabled = false;
+    setSaveState(false);
+  }
+  if (succeeded) importConfigModal.hide();
+});
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (saveButton.disabled) return;
   const model = modelInput.value.trim();
   const prompt = promptInput.value.trim();
   const apiKey = keyInput.value.trim();
