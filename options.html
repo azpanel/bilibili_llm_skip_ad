@@ -57,6 +57,11 @@
                 <i class="ti ti-history me-1" aria-hidden="true"></i>识别历史
               </button>
             </li>
+            <li class="nav-item" role="presentation">
+              <button id="tab-transfer" class="nav-link" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#panel-transfer" aria-controls="panel-transfer" aria-selected="false" data-tab="transfer">
+                <i class="ti ti-database-export me-1" aria-hidden="true"></i>导入导出
+              </button>
+            </li>
           </ul>
         </div>
 
@@ -249,22 +254,34 @@
                   <div id="statistics-breakdown-chart" class="statistics-breakdown-chart" aria-label="当日指标组成饼图"></div>
                 </article>
               </div>
+              <div id="panel-transfer" class="tab-pane fade" role="tabpanel" aria-labelledby="tab-transfer" data-panel="transfer">
+                <div class="mb-4">
+                  <h2 class="mb-1">导入导出</h2>
+                  <p class="text-secondary">备份配置与识别数据，或从 JSON 文件恢复。</p>
+                </div>
+                <section class="mb-4" aria-labelledby="export-config-title">
+                  <h3 id="export-config-title">导出备份</h3>
+                  <p class="text-secondary">统一备份已保存的配置、跳过用户、全部本地识别历史和每日统计，不受页面筛选影响。未保存的修改及缓存不会导出。</p>
+                  <label class="form-check mb-2"><input id="export-api-key" type="checkbox" class="form-check-input" aria-describedby="export-key-warning"><span class="form-check-label">导出时包含 API Key（明文）</span></label>
+                  <p id="export-key-warning" class="form-hint">默认不包含密钥。勾选后密钥将以明文保存在文件中，请妥善保管，避免公开分享。</p>
+                  <button id="export-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-download me-1" aria-hidden="true"></i>导出配置</button>
+                </section>
+                <section aria-labelledby="import-config-section-title">
+                  <h3 id="import-config-section-title">导入备份</h3>
+                  <p class="text-secondary">选择备份文件，预览确认后立即保存。历史按视频合并并保留较新记录，最多保留最新 500 条，统计重新计算；空历史不会清空本地记录。</p>
+                  <button id="import-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-upload me-1" aria-hidden="true"></i>导入配置</button>
+                  <input id="import-config-file" type="file" accept=".json,application/json" hidden>
+                </section>
+              </div>
             </div>
           </div>
 
           <div class="card-footer">
-            <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
-              <button id="export-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-download me-1" aria-hidden="true"></i>导出配置</button>
-              <button id="import-config" type="button" class="btn btn-outline-secondary"><i class="ti ti-upload me-1" aria-hidden="true"></i>导入配置</button>
-              <label class="form-check mb-0"><input id="export-api-key" type="checkbox" class="form-check-input"><span class="form-check-label">导出时包含 API Key（明文）</span></label>
-              <input id="import-config-file" type="file" accept=".json,application/json" hidden>
-            </div>
-            <p class="form-hint">统一备份已保存的配置、跳过用户、全部本地识别历史和每日统计，不受页面筛选影响。未保存的修改及缓存不会导出；包含密钥的文件请妥善保管。</p>
             <div class="d-flex flex-wrap align-items-center gap-2">
-            <button id="save-settings" type="submit" class="btn btn-primary">
-              <i class="ti ti-device-floppy me-1" aria-hidden="true"></i>保存设置
-            </button>
-            <div id="status" class="alert d-none mb-0" role="status" aria-live="polite" aria-atomic="true"></div>
+              <button id="save-settings" type="submit" class="btn btn-primary">
+                <i class="ti ti-device-floppy me-1" aria-hidden="true"></i>保存设置
+              </button>
+              <div id="status" class="alert d-none mb-0" role="status" aria-live="polite" aria-atomic="true"></div>
             </div>
           </div>
         </form>
