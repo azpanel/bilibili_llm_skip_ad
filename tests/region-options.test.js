@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_REGION_FALLBACK_MODEL } from "../lib/region-routing.js";
+import { mergeHistoryBackup } from "../lib/history.js";
 
 let instance = 0;
 async function withOptions(sync, run, local = {}) {
@@ -14,7 +15,7 @@ async function withOptions(sync, run, local = {}) {
       value: "", checked: false, dataset: {}, listeners: {},
       classList: { toggle() {}, remove() {}, add() {} },
       setAttribute() {}, removeAttribute() {}, focus() {}, append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; },
-      children: [], click() { this.clicked = true; }, remove() {},
+      children: [], style: { setProperty() {} }, click() { this.clicked = true; }, remove() {},
       addEventListener(type, listener) { this.listeners[type] = listener; },
       querySelector(selector) { if (!children.has(selector)) children.set(selector, element()); return children.get(selector); }
     };
@@ -27,12 +28,20 @@ async function withOptions(sync, run, local = {}) {
     createElement: (tag) => { const node = element(); node.tag = tag; created.push(node); return node; }, body: element()
   };
   globalThis.chrome = {
+    runtime: { sendMessage: async (message) => {
+      if (message.type === "GET_ANALYSIS_HISTORY") return { status: "completed", records: local.analysisHistory || [] };
+      if (message.type === "RESTORE_ANALYSIS_HISTORY") {
+        const { records, ...counts } = mergeHistoryBackup(local.analysisHistory || [], message.records);
+        local.analysisHistory = records;
+        return { status: "completed", ...counts };
+      }
+    } },
     storage: Object.fromEntries(Object.entries({ sync, local }).map(([area, values]) => [area, {
       get: async (requested) => Object.fromEntries(requested.filter((key) => key in values).map((key) => [key, values[key]])),
       set: async (updates) => Object.assign(values, structuredClone(updates))
     }]))
   };
-  globalThis.tabler = { Modal: { getOrCreateInstance: (node) => ({ show() { node.open = true; }, hide() { node.open = false; node.listeners["hidden.bs.modal"]?.(); } }) } };
+  globalThis.tabler = { Tooltip: { getOrCreateInstance() {} }, Modal: { getOrCreateInstance: (node) => ({ show() { node.open = true; }, hide() { node.open = false; node.listeners["hidden.bs.modal"]?.(); } }) } };
   globalThis.setTimeout = () => 1;
   globalThis.clearTimeout = () => {};
   globalThis.requestAnimationFrame = (callback) => callback();
@@ -63,6 +72,23 @@ async function selectConfig(query, text) {
   query("#import-config-file").files = [{ text: async () => text }];
   await query("#import-config-file").listeners.change();
 }
+
+test("版本2导入预览历史时间范围，确认合并并刷新列表，非法历史不写入", async () => {
+  const local = { analysisHistory: [{ aid: "1", recognizedAt: 1000, segments: [] }] };
+  await withOptions({}, async ({ query }) => {
+    const text = configFile({ skippedUploaderMids: ["123"] }, { version: 2, analysisHistory: [{ aid: "2", recognizedAt: 2000, segments: [] }] });
+    await selectConfig(query, text);
+    assert.match(query("#import-config-summary").children.at(-1).textContent, /1 条.*500 条/);
+    assert.equal(local.analysisHistory.length, 1);
+    await query("#confirm-import-config").listeners.click();
+    assert.equal(local.analysisHistory.length, 2);
+    assert.equal(query("#history-list").children.length, 2);
+    assert.match(query("#status").textContent, /历史新增 1 条/);
+    await selectConfig(query, configFile({ model: "bad" }, { version: 2, analysisHistory: [{ aid: "2", segments: [] }] }));
+    assert.match(query("#status").textContent, /识别历史无效/);
+    assert.notEqual(query("#model").value, "bad");
+  }, local);
+});
 
 test("导入预览不写入，取消保留设置，确认后刷新并持久化所有配置", async () => {
   const sync = { model: "old/model", prompt: "old prompt" };
@@ -120,18 +146,32 @@ test("导出读取已保存值，密钥默认排除、勾选后包含", async ()
   let blob;
   URL.createObjectURL = (value) => { blob = value; return "blob:test"; };
   try {
-    await withOptions({ model: "stored/model" }, async ({ query, created }) => {
+    await withOptions({ model: "stored/model", skippedUploaderMids: ["123"] }, async ({ query, created }) => {
       query("#model").value = "unsaved/model";
+      query("#history-only-with-ads").checked = true;
       for (const include of [false, true]) {
         query("#export-api-key").checked = include;
         await query("#export-config").listeners.click();
         const file = JSON.parse(await blob.text());
         assert.equal(file.settings.model, "stored/model");
+        assert.deepEqual(file.settings.skippedUploaderMids, ["123"]);
+        assert.equal(file.analysisHistory.length, 2);
+        assert.equal(file.statistics.daily.reduce((sum, row) => sum + row.recordCount, 0), 2);
         assert.equal(file.apiKey, include ? "secret" : undefined);
         assert.equal(created.findLast((node) => node.tag === "a").clicked, true);
       }
-    }, { openRouterApiKey: "secret" });
+    }, { openRouterApiKey: "secret", analysisHistory: [{ aid: "1", recognizedAt: 1000, segments: [] }, { aid: "2", recognizedAt: 2000, segments: [{ start: 0, end: 1 }] }] });
   } finally { URL.createObjectURL = previous; }
+});
+
+test("历史读取失败时拒绝生成不完整备份", async () => {
+  await withOptions({}, async ({ query, created }) => {
+    chrome.runtime.sendMessage = async () => ({ status: "failed", error: "历史读取失败" });
+    await query("#export-config").listeners.click();
+    assert.match(query("#status").textContent, /导出失败.*历史读取失败/);
+    assert.equal(created.some((node) => node.tag === "a"), false);
+    assert.equal(query("#export-config").disabled, false);
+  });
 });
 
 test("设置页保存并重新加载三种失败策略和自定义回退模型", async () => {

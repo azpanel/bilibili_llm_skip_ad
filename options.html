@@ -259,7 +259,7 @@
               <label class="form-check mb-0"><input id="export-api-key" type="checkbox" class="form-check-input"><span class="form-check-label">导出时包含 API Key（明文）</span></label>
               <input id="import-config-file" type="file" accept=".json,application/json" hidden>
             </div>
-            <p class="form-hint">仅导出已保存的配置，未保存的修改不会导出。不包含识别历史和缓存；包含密钥的文件请妥善保管。</p>
+            <p class="form-hint">统一备份已保存的配置、跳过用户、全部本地识别历史和每日统计，不受页面筛选影响。未保存的修改及缓存不会导出；包含密钥的文件请妥善保管。</p>
             <div class="d-flex flex-wrap align-items-center gap-2">
             <button id="save-settings" type="submit" class="btn btn-primary">
               <i class="ti ti-device-floppy me-1" aria-hidden="true"></i>保存设置
@@ -377,7 +377,7 @@
       <div class="modal-content">
         <div class="modal-header"><h2 id="import-config-title" class="modal-title">确认导入配置</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button></div>
         <div class="modal-body">
-          <p>以下配置将覆盖当前已保存的对应设置，未提供的配置保持原值。页面中未保存的修改将被清除。</p>
+          <p>以下配置将覆盖当前已保存的对应设置，未提供的配置保持原值。历史按视频合并并保留较新记录，最多保留最新 500 条，统计重新计算；空历史不会清空本地记录。页面中未保存的修改将被清除。</p>
           <dl id="import-config-summary" style="overflow-wrap: anywhere"></dl>
           <div id="import-config-notice" class="alert d-none" role="status" aria-live="polite"></div>
         </div>

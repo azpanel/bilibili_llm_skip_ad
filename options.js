@@ -543,6 +543,7 @@ async function loadHistory(force = false) {
     historyNotice.textContent = result?.error || "无法读取识别历史。";
     historyNotice.className = "alert alert-danger";
     historyList.replaceChildren();
+    historyLoaded = false;
     return;
   }
   historyRecords = Array.isArray(result.records) ? result.records : [];
@@ -1302,15 +1303,17 @@ document.querySelector("#export-config").addEventListener("click", async () => {
   setSaveState(true);
   let url;
   try {
-    const [sync, local] = await Promise.all([
+    const [sync, local, history] = await Promise.all([
       chrome.storage.sync.get(SYNC_CONFIG_KEYS),
-      chrome.storage.local.get(["openRouterApiKey", MODEL_CANDIDATES_KEY])
+      chrome.storage.local.get(["openRouterApiKey", MODEL_CANDIDATES_KEY]),
+      chrome.runtime.sendMessage({ type: "GET_ANALYSIS_HISTORY" })
     ]);
+    if (history?.status !== "completed" || !Array.isArray(history.records)) throw new Error(history?.error || "无法读取识别历史，备份未生成。");
     const config = createConfig(sync, local, {
       model: "deepseek/deepseek-chat", prompt: DEFAULT_PROMPT,
       ...normalizeRegionSettings({}), ...DEFAULT_RECOGNITION_RULES,
       skippedUploaderMids: [], hideOverlayInFullscreen: false, displayCurrency: "USD"
-    }, document.querySelector("#export-api-key").checked);
+    }, document.querySelector("#export-api-key").checked, history.records);
     url = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], { type: "application/json" }));
     const link = document.createElement("a");
     link.href = url;
@@ -1350,6 +1353,18 @@ importFileInput.addEventListener("change", async () => {
         : typeof value === "boolean" ? (value ? "开启" : "关闭") : String(value);
       summary.append(label, detail);
     }
+    const historyLabel = document.createElement("dt");
+    historyLabel.textContent = "识别历史与统计";
+    const historyDetail = document.createElement("dd");
+    if (config.analysisHistory?.length) {
+      const times = config.analysisHistory.map((record) => record.recognizedAt);
+      const earliest = times.reduce((a, b) => Math.min(a, b), Infinity);
+      const latest = times.reduce((a, b) => Math.max(a, b), 0);
+      historyDetail.textContent = `${times.length} 条，${new Date(earliest).toLocaleString()} 至 ${new Date(latest).toLocaleString()}。与本地合并，同一视频保留较新记录，相同时间保留本地记录；最多保留最新 500 条。统计根据合并结果重新计算。`;
+    } else {
+      historyDetail.textContent = "未包含历史或历史为空，保留本地历史。统计根据本地历史计算。";
+    }
+    summary.append(historyLabel, historyDetail);
     pendingConfig = config;
     setImportNotice();
     importConfigModal.show();
@@ -1380,9 +1395,17 @@ confirmImportButton.addEventListener("click", async () => {
     const results = await Promise.allSettled(areas.map((area) => chrome.storage[area].set(updates[area])));
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
+    let historySummary = "";
+    if (Object.hasOwn(pendingConfig, "analysisHistory")) {
+      const restored = await chrome.runtime.sendMessage({ type: "RESTORE_ANALYSIS_HISTORY", records: pendingConfig.analysisHistory });
+      if (restored?.status !== "completed") throw new Error(restored?.error || "无法恢复识别历史。");
+      historySummary = `历史新增 ${restored.added} 条、更新 ${restored.updated} 条、重复或较旧 ${restored.duplicates} 条、超限移除 ${restored.removed} 条。`;
+      await loadHistory(true);
+      if (!historyLoaded) throw new Error("历史已保存，但页面刷新失败，请重新打开设置页。");
+    }
     keyInput.value = "";
     if (await loadSettings()) {
-      setStatus("配置已导入并保存。", "success");
+      setStatus(`配置已导入并保存。${historySummary}`, "success");
       if (statisticsCharts.size) {
         ensureExchangeRate(displayCurrency).then(renderStatistics).catch((error) => {
           statisticsNotice.textContent = error.message || "无法获取汇率，请重新打开统计页。";

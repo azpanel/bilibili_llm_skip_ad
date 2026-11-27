@@ -4,7 +4,7 @@ import { normalizeRecognitionRules, planRecognitionRanges, recognitionRuleFinger
 
 import { normalizeOpenRouterCatalog } from "./lib/model-catalog.js";
 import { detectRegion, resolveModelRouting, summarizeModelRouting } from "./lib/region-routing.js";
-import { ANALYSIS_HISTORY_KEY, normalizeHistoryRecord, upsertHistory } from "./lib/history.js";
+import { ANALYSIS_HISTORY_KEY, normalizeHistoryRecord, upsertHistory, mergeHistoryBackup, validateHistoryBackup } from "./lib/history.js";
 
 const DEFAULT_PROMPT = `你是视频跳过片段识别助手。你的唯一任务是：根据视频标题、简介和带时间戳字幕，找出“与视频主线无关、观众跳过后不影响理解视频主要内容”的商业植入/赞助推广片段。
 
@@ -99,6 +99,13 @@ const uploaderProfileRequests = new Map();
 let openRouterCatalogRequest = null;
 let historyWrite = Promise.resolve();
 
+function queueHistoryOperation(operation) {
+  const result = historyWrite.then(operation);
+  // Keep the queue usable after a failed write, while rejecting this caller.
+  historyWrite = result.catch(() => {});
+  return result;
+}
+
 function normalizeUsage(usage) {
   return {
     promptTokens: Number.isFinite(Number(usage?.prompt_tokens)) ? Number(usage.prompt_tokens) : null,
@@ -111,27 +118,38 @@ function normalizeUsage(usage) {
 function saveAnalysisHistory(metadata, segments, usage) {
   const record = normalizeHistoryRecord({ ...metadata, segments, usage, recognizedAt: Date.now() });
   if (!record) return Promise.resolve();
-  historyWrite = historyWrite.then(async () => {
+  return queueHistoryOperation(async () => {
     const stored = await chrome.storage.local.get(ANALYSIS_HISTORY_KEY);
     await chrome.storage.local.set({ [ANALYSIS_HISTORY_KEY]: upsertHistory(stored[ANALYSIS_HISTORY_KEY], record) });
   });
-  return historyWrite;
 }
 
 async function getAnalysisHistory() {
-  await historyWrite;
-  const stored = await chrome.storage.local.get(ANALYSIS_HISTORY_KEY);
-  return { status: "completed", records: Array.isArray(stored[ANALYSIS_HISTORY_KEY]) ? stored[ANALYSIS_HISTORY_KEY] : [] };
+  return queueHistoryOperation(async () => {
+    const stored = await chrome.storage.local.get(ANALYSIS_HISTORY_KEY);
+    return { status: "completed", records: Array.isArray(stored[ANALYSIS_HISTORY_KEY]) ? stored[ANALYSIS_HISTORY_KEY] : [] };
+  });
 }
 
 async function deleteAnalysisHistory(id) {
-  historyWrite = historyWrite.then(async () => {
+  await queueHistoryOperation(async () => {
     const stored = await chrome.storage.local.get(ANALYSIS_HISTORY_KEY);
     const records = Array.isArray(stored[ANALYSIS_HISTORY_KEY]) ? stored[ANALYSIS_HISTORY_KEY] : [];
     await chrome.storage.local.set({ [ANALYSIS_HISTORY_KEY]: records.filter((record) => record?.id !== id) });
   });
-  await historyWrite;
   return { status: "completed" };
+}
+
+async function restoreAnalysisHistory(records) {
+  const incoming = validateHistoryBackup(records);
+  return queueHistoryOperation(async () => {
+    const stored = await chrome.storage.local.get(ANALYSIS_HISTORY_KEY);
+    const current = stored[ANALYSIS_HISTORY_KEY] ?? [];
+    if (!incoming.length) return { status: "completed", added: 0, updated: 0, duplicates: 0, removed: 0 };
+    const { records: merged, ...counts } = mergeHistoryBackup(current, incoming);
+    await chrome.storage.local.set({ [ANALYSIS_HISTORY_KEY]: merged });
+    return { status: "completed", ...counts };
+  });
 }
 
 async function fetchOpenRouterCatalog() {
@@ -658,6 +676,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type === "DELETE_ANALYSIS_HISTORY") {
     deleteAnalysisHistory(message.id).then(sendResponse).catch((error) => sendResponse({ status: "failed", error: error.message || "无法删除识别历史。" }));
+    return true;
+  }
+  if (message.type === "RESTORE_ANALYSIS_HISTORY") {
+    restoreAnalysisHistory(message.records).then(sendResponse).catch((error) => sendResponse({ status: "failed", error: error.message || "无法恢复识别历史。" }));
     return true;
   }
   if (message.type === "GET_OPENROUTER_MODELS") {

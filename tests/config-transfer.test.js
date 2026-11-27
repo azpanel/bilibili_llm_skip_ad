@@ -9,7 +9,7 @@ const defaults = {
 };
 const encode = (settings, extra = {}) => JSON.stringify({ format: CONFIG_FORMAT, version: 1, settings, ...extra });
 
-test("配置往返覆盖所有设置，默认不导出密钥、历史和缓存", () => {
+test("配置往返覆盖所有设置，默认不导出密钥和缓存", () => {
   const sync = { ...defaults, model: "custom/model", skippedUploaderMids: ["00123", "123"], displayCurrency: "CNY", history: [1] };
   const local = { modelCandidates: [" a/b ", "a/b"], openRouterApiKey: "secret", analysisHistory: [1] };
   const exported = createConfig(sync, local, defaults);
@@ -21,6 +21,22 @@ test("配置往返覆盖所有设置，默认不导出密钥、历史和缓存",
   assert.deepEqual(updates.sync, { ...defaults, model: "custom/model", skippedUploaderMids: ["123"], displayCurrency: "CNY" });
   assert.deepEqual(updates.local, { modelCandidates: ["a/b"] });
   assert.equal(parseConfig(JSON.stringify(createConfig(sync, local, defaults, true))).apiKey, "secret");
+});
+
+test("版本2备份包含历史与统计，版本1不恢复历史，统计快照不作为恢复依据", () => {
+  const history = [{ bvid: "BVtest", recognizedAt: 1000, segments: [], usage: { totalTokens: 10, cost: 0.01 } }];
+  const backup = createConfig({ skippedUploaderMids: ["123"] }, {}, defaults, false, history);
+  assert.equal(backup.version, 2);
+  assert.equal(backup.analysisHistory.length, 1);
+  assert.equal(backup.statistics.daily[0].recordCount, 1);
+  backup.statistics = { tampered: true };
+  const restored = parseConfig(JSON.stringify(backup));
+  assert.equal(restored.analysisHistory[0].recognizedAt, 1000);
+  assert.deepEqual(restored.settings.skippedUploaderMids, ["123"]);
+  assert.equal(restored.statistics, undefined);
+  assert.equal(parseConfig(encode({ model: "old" }, { analysisHistory: history })).analysisHistory, undefined);
+  assert.deepEqual(parseConfig(encode({}, { version: 2, analysisHistory: [] })).analysisHistory, []);
+  assert.throws(() => parseConfig(encode({ model: "m" }, { version: 2, analysisHistory: [{ ...history[0], recognizedAt: null }] })));
 });
 
 test("新安装导出默认设置及候选模型", () => {
@@ -37,7 +53,7 @@ test("部分导入保留未指定字段和空密钥，忽略未知字段", () =>
 });
 
 test("拒绝损坏文件、错误格式版本及无有效设置", () => {
-  for (const text of ["{", "null", "[]", "{}", encode({ model: "m" }, { version: 2 }), encode(null), encode([]), encode({}), encode({ model: "m" }, { apiKey: 42 })]) {
+  for (const text of ["{", "null", "[]", "{}", encode({ model: "m" }, { version: 3 }), encode(null), encode([]), encode({}), encode({ model: "m" }, { apiKey: 42 })]) {
     assert.throws(() => parseConfig(text));
   }
 });

@@ -43,6 +43,57 @@ function llmResponse(segments = []) {
   return Response.json({ choices: [{ message: { content: JSON.stringify({ segments }) } }], usage: { total_tokens: 10, cost: 0.001 } });
 }
 
+test("历史恢复与读取、删除按队列执行，读取等待写入完成", async () => {
+  await withBackground({}, async () => { throw new Error("不应访问网络"); }, async ({ send, stores }) => {
+    const write = chrome.storage.local.set;
+    let release;
+    let entered;
+    const blocked = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { entered = resolve; });
+    chrome.storage.local.set = async (updates) => { entered(); await blocked; return write(updates); };
+    const restore = send({ type: "RESTORE_ANALYSIS_HISTORY", records: [{ aid: "1", recognizedAt: 1000, segments: [] }] });
+    await started;
+    let readCompleted = false;
+    const read = send({ type: "GET_ANALYSIS_HISTORY" }).then((result) => { readCompleted = true; return result; });
+    const remove = send({ type: "DELETE_ANALYSIS_HISTORY", id: "av1" });
+    await Promise.resolve();
+    assert.equal(readCompleted, false);
+    release();
+    assert.equal((await restore).added, 1);
+    assert.equal((await read).records.length, 1);
+    assert.equal((await remove).status, "completed");
+    assert.deepEqual(stores.local.analysisHistory, []);
+  });
+});
+
+test("历史恢复校验失败不写入，存储失败后队列仍支持恢复、读取和删除", async () => {
+  await withBackground({}, async () => { throw new Error("不应访问网络"); }, async ({ send, stores }) => {
+    const record = { aid: "1", recognizedAt: 1000, segments: [] };
+    assert.equal((await send({ type: "RESTORE_ANALYSIS_HISTORY", records: [{ ...record, recognizedAt: null }] })).status, "failed");
+    assert.equal(stores.local.analysisHistory, undefined);
+    const write = chrome.storage.local.set;
+    chrome.storage.local.set = async () => { throw new Error("quota"); };
+    assert.equal((await send({ type: "RESTORE_ANALYSIS_HISTORY", records: [record] })).status, "failed");
+    chrome.storage.local.set = write;
+    assert.equal((await send({ type: "RESTORE_ANALYSIS_HISTORY", records: [record] })).added, 1);
+    assert.equal((await send({ type: "RESTORE_ANALYSIS_HISTORY", records: [record] })).duplicates, 1);
+    assert.equal((await send({ type: "RESTORE_ANALYSIS_HISTORY", records: [] })).removed, 0);
+    assert.equal((await send({ type: "GET_ANALYSIS_HISTORY" })).records.length, 1);
+    assert.equal((await send({ type: "DELETE_ANALYSIS_HISTORY", id: "av1" })).status, "completed");
+  });
+});
+
+test("恢复与实时识别并行时两者的历史都保留", async () => {
+  await withBackground({}, async (url) => url === REGION_TRACE_URL ? new Response("loc=US") : llmResponse(), async ({ send, stores }) => {
+    const results = await Promise.all([
+      send({ type: "RESTORE_ANALYSIS_HISTORY", records: [{ aid: "1", recognizedAt: 1000, segments: [] }] }),
+      send(analysis)
+    ]);
+    assert.ok(results.every((result) => result.status === "completed"));
+    assert.deepEqual(new Set(stores.local.analysisHistory.map((record) => record.id)), new Set(["av1", "bvtest"]));
+  });
+});
+
 test("后台先检测后请求，使用默认回退且历史、调试、实时消息与缓存一致", async () => {
   const calls = [];
   await withBackground({}, async (url, options) => {
